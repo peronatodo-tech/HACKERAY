@@ -1,0 +1,10 @@
+# Clave de API y memoria local: NUNCA subir
+config.json
+sentinel.db
+sentinel.db-shm
+sentinel.db-wal
+_datos/
+_datatest/
+dumps/
+__pycache__/
+*.pyc
