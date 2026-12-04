@@ -1,0 +1,3 @@
+# SENTINEL no necesita dependencias externas de Python.
+# Solo librería estándar (probado en 3.12). Este fichero existe para que
+# Render/Railway/Koyeb detecten el proyecto como aplicación Python.
