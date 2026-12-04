@@ -1,0 +1,88 @@
+# =============================================================================
+#  SENTINEL 3.1 - imagen completa: app + 24 escáneres + SecLists
+# =============================================================================
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    SENTINEL_HOST=0.0.0.0 \
+    SENTINEL_DATA=/data \
+    SENTINEL_ALCANCE_ESTRICTO=0 \
+    PORT=8000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl wget unzip tar perl procps git openssl \
+        dnsutils netcat-openbsd ruby ruby-dev build-essential \
+        libnet-ssleay-perl libio-socket-ssl-perl liblwp-protocol-https-perl \
+        nmap masscan sqlmap whatweb gobuster hydra john seclists \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG NIKTO_V=2.6.1
+RUN set -eux; \
+    curl -fsSL -o /tmp/nikto.tar.gz \
+      "https://github.com/sullo/nikto/archive/refs/tags/${NIKTO_V}.tar.gz"; \
+    mkdir -p /opt/nikto; \
+    tar xzf /tmp/nikto.tar.gz -C /opt/nikto --strip-components=1; \
+    printf '#!/bin/sh\nexec perl /opt/nikto/program/nikto.pl "$@"\n' \
+      > /usr/local/bin/nikto; \
+    chmod +x /usr/local/bin/nikto; \
+    rm -f /tmp/nikto.tar.gz; \
+    nikto -Version | head -1
+
+ARG TARGETARCH=amd64
+ARG NUCLEI_V=3.11.1
+ARG SUBFINDER_V=2.17.0
+ARG HTTPX_V=1.13.0
+ARG KATANA_V=1.9.0
+ARG FFUF_V=2.3.0
+ARG NAABU_V=2.9.1
+ARG DNSX_V=1.2.1
+RUN set -eux; cd /tmp; G=https://github.com; \
+    curl -fsSL -o nuclei.zip    "$G/projectdiscovery/nuclei/releases/download/v${NUCLEI_V}/nuclei_${NUCLEI_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o subfinder.zip "$G/projectdiscovery/subfinder/releases/download/v${SUBFINDER_V}/subfinder_${SUBFINDER_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o httpx.zip     "$G/projectdiscovery/httpx/releases/download/v${HTTPX_V}/httpx_${HTTPX_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o katana.zip    "$G/projectdiscovery/katana/releases/download/v${KATANA_V}/katana_${KATANA_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o naabu.zip     "$G/projectdiscovery/naabu/releases/download/v${NAABU_V}/naabu_${NAABU_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o dnsx.zip      "$G/projectdiscovery/dnsx/releases/download/v${DNSX_V}/dnsx_${DNSX_V}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL -o ffuf.tgz      "$G/ffuf/ffuf/releases/download/v${FFUF_V}/ffuf_${FFUF_V}_linux_${TARGETARCH}.tar.gz"; \
+    unzip -q -o nuclei.zip    nuclei    -d /usr/local/bin; \
+    unzip -q -o subfinder.zip subfinder -d /usr/local/bin; \
+    unzip -q -o httpx.zip     httpx     -d /usr/local/bin; \
+    unzip -q -o katana.zip    katana    -d /usr/local/bin; \
+    unzip -q -o naabu.zip     naabu     -d /usr/local/bin; \
+    unzip -q -o dnsx.zip      dnsx      -d /usr/local/bin; \
+    tar xzf ffuf.tgz -C /usr/local/bin ffuf; \
+    chmod +x /usr/local/bin/*; \
+    rm -f *.zip *.tgz
+
+RUN pip install --no-cache-dir dirsearch arjun commix wafw00f \
+    && dirsearch --version
+RUN gem install --no-document wpscan
+
+ARG DALFOX_V=2.9.2
+ARG GOSPIDER_V=1.1.6
+ARG FEROX_V=2.11.0
+RUN set -eux; cd /tmp; G=https://github.com; \
+    curl -fsSL -o dalfox.tgz "$G/hahwul/dalfox/releases/download/v${DALFOX_V}/dalfox_${DALFOX_V}_linux_${TARGETARCH}.tar.gz"; \
+    curl -fsSL -o gos.zip    "$G/jaeles-project/gospider/releases/download/v${GOSPIDER_V}/gospider-v${GOSPIDER_V}-linux-${TARGETARCH}.zip"; \
+    curl -fsSL -o ferox.tgz  "$G/epi052/feroxbuster/releases/download/v${FEROX_V}/x86_64-linux-feroxbuster.tar.gz"; \
+    tar xzf dalfox.tgz -C /usr/local/bin dalfox; \
+    unzip -q -o gos.zip -d /usr/local/bin; \
+    tar xzf ferox.tgz -C /usr/local/bin; \
+    chmod +x /usr/local/bin/dalfox /usr/local/bin/gospider /usr/local/bin/feroxbuster; \
+    rm -f *.tgz *.zip
+
+RUN nuclei -update-templates -silent || true
+
+WORKDIR /app
+COPY sentinel.py /app/sentinel.py
+RUN mkdir -p /data /data/dumps
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request,sys; \
+sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+__import__('os').environ.get('PORT','8000')+'/salud',timeout=4).status==200 else 1)"
+
+CMD ["python", "/app/sentinel.py"]
