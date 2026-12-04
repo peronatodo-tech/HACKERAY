@@ -522,3 +522,587 @@ def t_subdominios(dominio: str) -> dict:
                 nombres.add(n)
     return {"dominio": dominio, "total": len(nombres),
             "subdominios": sorted(nombres)[:5000]}
+def t_puertos(host: str, puertos: str = "21,22,25,53,80,443,3306,5432,6379,8080,8443,9200,27017") -> dict:
+    """Escaneo TCP connect. Acepta listas y rangos completos (1-65535)."""
+    lista = []
+    for trozo in str(puertos).replace(" ", ",").split(","):
+        if "-" in trozo:
+            a, _, b = trozo.partition("-")
+            try:
+                lista.extend(range(int(a), min(int(b), int(a) + 65535) + 1))
+            except ValueError:
+                pass
+        elif trozo.strip().isdigit():
+            lista.append(int(trozo))
+    lista = sorted(set(lista))[:65535]
+    if not en_alcance(host):
+        return {"host": host, "error": "host fuera de alcance estricto"}
+    abiertos, cerrados = [], 0
+    for p in lista:
+        try:
+            with socket.create_connection((host, p), timeout=2):
+                abiertos.append(p)
+        except Exception:
+            cerrados += 1
+    return {"host": host, "probados": len(lista), "abiertos": abiertos,
+            "cerrados": cerrados,
+            "nota": "puerto abierto = hay algo escuchando; falta identificar servicio"}
+
+
+def t_tls(host: str, puerto: int = 443) -> dict:
+    """Certificado, cifrado y versiones de TLS aceptadas."""
+    if not en_alcance(host):
+        return {"host": host, "error": "host fuera de alcance"}
+    salida = {"host": host, "puerto": puerto, "versiones": {}}
+    # OJO: se usan las constantes de ssl.TLSVersion (no ssl.TLSv1, que es un
+    # metodo de protocolo). Para negociar TLS 1.0/1.1 con OpenSSL 3 hay que
+    # bajar el nivel de seguridad a 0, o el handshake se rechaza en local.
+    versiones = [("TLS1.0", getattr(ssl.TLSVersion, "TLSv1", None), True),
+                 ("TLS1.1", getattr(ssl.TLSVersion, "TLSv1_1", None), True),
+                 ("TLS1.2", getattr(ssl.TLSVersion, "TLSv1_2", None), False),
+                 ("TLS1.3", getattr(ssl.TLSVersion, "TLSv1_3", None), False)]
+    for nombre, ver, antiguo in versiones:
+        if ver is None:
+            salida["versiones"][nombre] = "no soportado por este Python"
+            continue
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+            if antiguo:
+                try:
+                    ctx.set_ciphers("ALL:@SECLEVEL=0")
+                except Exception:
+                    pass
+            with socket.create_connection((host, puerto), timeout=8) as s:
+                with ctx.wrap_socket(s, server_hostname=host) as ss:
+                    salida["versiones"][nombre] = "ACEPTA (%s)" % ss.version()
+        except ssl.SSLError as e:
+            motivo = "rechazado por el servidor" if "SSL" not in str(e)[:20] else "rechaza"
+            salida["versiones"][nombre] = "rechaza (%s)" % (str(e)[:70] or motivo)
+        except Exception as e:
+            salida["versiones"][nombre] = "rechaza (%s)" % type(e).__name__
+
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, puerto), timeout=8) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as ss:
+                cert = ss.getpeercert() or {}
+                salida["certificado_valido"] = True
+                salida["cifrado"] = ss.cipher()[0] if ss.cipher() else ""
+                salida["emisor"] = str(cert.get("issuer"))
+                salida["sujeto"] = str(cert.get("subject"))
+                salida["hasta"] = cert.get("notAfter")
+    except ssl.SSLCertVerificationError as e:
+        salida["certificado_valido"] = False
+        salida["error_certificado"] = str(e)[:200]
+    except Exception as e:
+        salida["certificado_valido"] = "desconocido"
+        salida["error"] = str(e)[:200]
+    if any("ACEPTA" in str(v) for k, v in salida["versiones"].items()
+           if k in ("TLS1.0", "TLS1.1")):
+        salida["advertencia_proxy"] = (
+            "TLS 1.0/1.1 aceptado puede ser FALSO POSITIVO si estas detras de "
+            "un proxy que inspecciona TLS (red corporativa, antivirus, sandbox). "
+            "Repite la prueba desde otra red antes de reportarlo.")
+    salida["nota"] = ("si el certificado lo emite un proxy local, las versiones "
+                      "antiguas las acepta el proxy y no el servidor")
+    return salida
+
+
+def t_cabeceras(url: str) -> dict:
+    """Analiza cabeceras de seguridad de una página real (no de assets)."""
+    r = peticion(url)
+    if r["error"]:
+        return {"url": url, "error": r["error"]}
+    cab = r["cabeceras"]
+    presentes, ausentes = {}, []
+    for h in CAB_SEGURIDAD:
+        if h in cab:
+            presentes[h] = cab[h][:220]
+        else:
+            ausentes.append(h)
+    hallazgos = []
+    if "x-frame-options" not in cab and "frame-ancestors" not in cab.get("content-security-policy", ""):
+        hallazgos.append("Posible clickjacking: sin X-Frame-Options ni frame-ancestors")
+    csp = cab.get("content-security-policy", "")
+    if not csp:
+        hallazgos.append("Sin Content-Security-Policy")
+    if "'unsafe-inline'" in csp or "'unsafe-eval'" in csp:
+        hallazgos.append("CSP permite unsafe-inline/unsafe-eval")
+    for c in (cab.get("set-cookie", "") or "").split(","):
+        cl = c.lower()
+        if cl and "secure" not in cl:
+            hallazgos.append("Cookie sin Secure: " + c[:80])
+        if cl and "httponly" not in cl:
+            hallazgos.append("Cookie sin HttpOnly: " + c[:80])
+        break
+    return {"url": url, "codigo": r["codigo"], "presentes": presentes,
+            "ausentes": ausentes, "observaciones": hallazgos,
+            "nota": "prueba siempre la PÁGINA, no un .js ni un .css estático"}
+
+
+def t_rutas(url_base: str, extra: str = "") -> dict:
+    """Prueba rutas sensibles comunes. Bounded y con pausa."""
+    palabras = list(PALABRAS_RUTAS)
+    if extra:
+        palabras += [p.strip() for p in extra.split(",") if p.strip()]
+    base = url_base.rstrip("/")
+    encontradas, probadas = [], 0
+    for p in palabras[:3000]:
+        u = "%s/%s" % (base, p)
+        try:
+            r = peticion(u, plazo=12)
+        except ErrorHerramienta as e:
+            return {"base": base, "error": str(e), "encontradas": encontradas}
+        probadas += 1
+        if r["error"]:
+            continue
+        if r["codigo"] in (200, 204, 301, 302, 401, 403) and r["codigo"] != 404:
+            encontradas.append({"ruta": p, "codigo": r["codigo"],
+                                "bytes": len(r["texto"]),
+                                "tipo": r["cabeceras"].get("content-type", "")[:60]})
+    return {"base": base, "probadas": probadas, "encontradas": encontradas,
+            "nota": "revisa manualmente: un 200 puede ser una página de error suave"}
+
+
+def t_graphql(url: str) -> dict:
+    """Comprueba introspección y fuga de esquema por mensajes de error."""
+    salida = {"url": url}
+    q1 = {"query": "query Probe { __schema { queryType { name } types { name } } }"}
+    r = peticion(url, "POST", {"Content-Type": "application/json"}, json.dumps(q1))
+    if r["error"]:
+        return {"url": url, "error": r["error"]}
+    salida["introspeccion"] = ("HABILITADA" if '"__schema"' in r["texto"]
+                               and '"errors"' not in r["texto"] else "bloqueada o con errores")
+    salida["respuesta_introspeccion"] = r["texto"][:600]
+    q2 = {"query": "{ campoInexistenteXYZ }"}
+    r2 = peticion(url, "POST", {"Content-Type": "application/json"}, json.dumps(q2))
+    salida["fuga_por_errores"] = r2["texto"][:900]
+    if "stacktrace" in r2["texto"].lower():
+        salida["alerta"] = ("FILTRA STACK TRACES: expone rutas internas y versiones")
+    return salida
+
+
+def t_cors(url: str) -> dict:
+    """Prueba si el CORS refleja orígenes arbitrarios con credenciales."""
+    p = urllib.parse.urlparse(url)
+    host = p.hostname or ""
+    raiz = ".".join(host.split(".")[-2:]) if host.count(".") >= 1 else host
+    origenes = ["https://centinela-inventado-9182." + raiz,
+                "https://evil.example", "null"]
+    salida = {"url": url, "pruebas": []}
+    for o in origenes:
+        try:
+            esperar_turno(host)
+            contar_peticion()
+            req = urllib.request.Request(url, method="OPTIONS", headers={
+                "Origin": o, "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+                "User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=15, context=_CTX) as r:
+                cab = {k.lower(): v for k, v in r.headers.items()}
+                cod = getattr(r, "status", 0)
+        except urllib.error.HTTPError as e:
+            cab = {k.lower(): v for k, v in (e.headers or {}).items()}
+            cod = e.code
+        except Exception as e:
+            salida["pruebas"].append({"origen": o, "error": str(e)[:120]})
+            continue
+        acao = cab.get("access-control-allow-origin", "")
+        acac = cab.get("access-control-allow-credentials", "")
+        salida["pruebas"].append({
+            "origen": o, "estado": cod, "allow_origin": acao,
+            "allow_credentials": acac,
+            "refleja": bool(acao and (acao == o or acao == "*")),
+            "critico": bool(acao == o and acac.lower() == "true")})
+    salida["resumen"] = ("CORS refleja orígenes con credenciales: explotable si un "
+                         "subdominio puede ser controlado por un atacante"
+                         if any(x.get("critico") for x in salida["pruebas"])
+                         else "CORS no refleja orígenes arbitrarios con credenciales")
+    return salida
+
+
+def t_js(url: str) -> dict:
+    """Analiza un JS en busca de endpoints y secretos embebidos."""
+    r = peticion(url)
+    if r["error"]:
+        return {"url": url, "error": r["error"]}
+    t = r["texto"]
+    urls = sorted(set(re.findall(r"https?://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,120}", t)))[:60]
+    patrones = {
+        "posibles_api_keys": r"(?:api[_-]?key|apikey|secret|token)['\"]?\s*[:=]\s*['\"]([A-Za-z0-9_\-]{16,80})",
+        "aws": r"AKIA[0-9A-Z]{16}",
+        "google": r"AIza[0-9A-Za-z_\-]{35}",
+        "stripe": r"(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}",
+        "bearer": r"Bearer\s+[A-Za-z0-9._\-]{20,}",
+    }
+    secretos = {}
+    for nombre, rx in patrones.items():
+        m = re.findall(rx, t)
+        if m:
+            secretos[nombre] = [str(x)[:60] for x in m[:5]]
+    return {"url": url, "bytes": len(t), "urls": urls, "posibles_secretos": secretos,
+            "nota": "los 'secretos' requieren validación manual: pueden ser falsos positivos"}
+
+
+def t_whois(dominio: str) -> dict:
+    """WHOIS básico por socket (puerto 43)."""
+    servidor = "whois.iana.org"
+    try:
+        with socket.create_connection((servidor, 43), timeout=10) as s:
+            s.sendall((dominio + "\r\n").encode())
+            datos = b""
+            while len(datos) < 20000:
+                trozo = s.recv(4096)
+                if not trozo:
+                    break
+                datos += trozo
+    except Exception as e:
+        return {"dominio": dominio, "error": str(e)[:160]}
+    texto = datos.decode("utf-8", "replace")
+    campos = {}
+    for linea in texto.splitlines():
+        if ":" in linea:
+            k, _, v = linea.partition(":")
+            k = k.strip().lower()
+            if k in ("domain", "organisation", "org", "country", "created",
+                     "changed", "registrar", "refer"):
+                campos.setdefault(k, v.strip()[:200])
+    return {"dominio": dominio, "campos": campos}
+
+
+def t_guardar_hallazgo(titulo: str, severidad: str, host: str = "",
+                       detalle: str = "", evidencia: str = "",
+                       remediacion: str = "", cvss: float = 0,
+                       cwe: str = "", estado: str = "confirmado",
+                       endpoint: str = "", metodo: str = "") -> dict:
+    """Guarda un hallazgo CONFIRMADO (o hipótesis marcada como tal). Cuanto más
+    completa sea la evidencia, más útil es el informe final."""
+    sev = (severidad or "info").lower().strip()
+    if sev not in SEVERIDADES:
+        sev = "info"
+    est = (estado or "confirmado").lower().strip()
+    if est not in ("confirmado", "hipotesis", "descartado"):
+        est = "hipotesis"
+    try:
+        nota = float(cvss or 0)
+    except Exception:
+        nota = 0.0
+    if nota < 0 or nota > 10:
+        nota = 0.0
+    db_exec("""INSERT INTO finding(ts,host,titulo,sev,detalle,evidencia,remediacion,
+                                  cvss,cwe,estado,endpoint,metodo,scan_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (time.time(), host[:300], titulo[:300], sev, detalle[:6000],
+             evidencia[:6000], remediacion[:4000], nota, (cwe or "")[:40],
+             est, (endpoint or "")[:500], (metodo or "")[:20],
+             ESTADO.get("scan_id") or ""))
+    return {"guardado": True, "titulo": titulo, "severidad": sev, "estado": est,
+            "total": db_all("SELECT COUNT(*) c FROM finding")[0]["c"]}
+
+
+def t_borrar_hallazgo(id: int) -> dict:
+    """Borra un hallazgo por su id (para falsos positivos)."""
+    try:
+        db_exec("DELETE FROM finding WHERE id=?", (int(id),))
+        return {"borrado": True, "id": id}
+    except Exception as e:
+        return {"error": str(e)[:150]}
+
+
+def t_estadisticas() -> dict:
+    """Resumen numérico del proyecto: hallazgos por severidad, peticiones,
+    secretos, volcados y conversaciones guardadas."""
+    porsev = {r["sev"]: r["c"] for r in db_all(
+        "SELECT sev, COUNT(*) c FROM finding GROUP BY sev")}
+    return {"hallazgos_por_severidad": porsev,
+            "hallazgos_total": sum(porsev.values()),
+            "hosts": [r["host"] for r in db_all(
+                "SELECT host, COUNT(*) c FROM finding WHERE host<>'' "
+                "GROUP BY host ORDER BY c DESC LIMIT 15")],
+            "peticiones_registradas": db_all("SELECT COUNT(*) c FROM http_log")[0]["c"],
+            "escaneos": db_all("SELECT id,objetivo,estado,hallazgos FROM scan "
+                               "ORDER BY ts DESC LIMIT 10"),
+            "notas": db_all("SELECT COUNT(*) c FROM nota")[0]["c"],
+            "secretos": db_all("SELECT COUNT(*) c FROM secreto")[0]["c"],
+            "volcados": db_all("SELECT COUNT(*) c FROM dump")[0]["c"],
+            "filas_volcadas": db_all("SELECT COALESCE(SUM(filas),0) c FROM dump")[0]["c"]}
+
+
+def t_buscar_memoria(consulta: str) -> dict:
+    """Busca en conversaciones y hallazgos anteriores."""
+    msgs = buscar_memoria(consulta, 8)
+    fils = db_all("""SELECT titulo, sev, host FROM finding
+                     WHERE titulo LIKE ? OR detalle LIKE ? LIMIT 10""",
+                  ("%" + consulta + "%", "%" + consulta + "%"))
+    return {"conversaciones": msgs, "hallazgos": fils}
+
+
+def t_listar_hallazgos() -> dict:
+    """Lista todos los hallazgos guardados en este proyecto."""
+    return {"hallazgos": db_all(
+        "SELECT id,titulo,sev,host,detalle FROM finding ORDER BY ts DESC LIMIT 100")}
+
+
+# --------------------------------------------------------------------------- #
+# MÓDULO CRIPTO - primitivas en Python puro (cero dependencias)
+# --------------------------------------------------------------------------- #
+# Sirve para auditar cualquier material: semillas, claves, keystores, direcciones.
+# --------------------------------------------------------------------------- #
+
+import unicodedata  # noqa: E402
+
+_ALF58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _sha256(b: bytes) -> bytes:
+    import hashlib
+    return hashlib.sha256(b).digest()
+
+
+def _hash160(b: bytes) -> bytes:
+    import hashlib
+    return hashlib.new("ripemd160", hashlib.sha256(b).digest()).digest()
+
+
+# ------------------------------- Keccak-256 -------------------------------- #
+_RC = [0x0000000000000001, 0x0000000000008082, 0x800000000000808A,
+       0x8000000080008000, 0x000000000000808B, 0x0000000080000001,
+       0x8000000080008081, 0x8000000000008009, 0x000000000000008A,
+       0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+       0x000000008000808B, 0x800000000000008B, 0x8000000000008089,
+       0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
+       0x000000000000800A, 0x800000008000000A, 0x8000000080008081,
+       0x8000000000008080, 0x0000000080000001, 0x8000000080008008]
+_ROT = [[0, 36, 3, 41, 18], [1, 44, 10, 45, 2], [62, 6, 43, 15, 61],
+        [28, 55, 25, 21, 56], [27, 20, 39, 8, 14]]
+_M64 = (1 << 64) - 1
+
+
+def _rol(x: int, n: int) -> int:
+    return ((x << n) | (x >> (64 - n))) & _M64 if n else x
+
+
+def _keccak_f(a: list) -> list:
+    for rnd in range(24):
+        c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
+        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(5):
+                a[x + 5 * y] ^= d[x]
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol(a[x + 5 * y], _ROT[x][y])
+        for x in range(5):
+            for y in range(5):
+                a[x + 5 * y] = b[x + 5 * y] ^ \
+                    ((~b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y])
+        a[0] ^= _RC[rnd]
+    return a
+
+
+def keccak256(datos: bytes) -> bytes:
+    """Keccak-256 original (el de Ethereum, no SHA3-256)."""
+    tasa = 136
+    p = bytearray(datos)
+    p.append(0x01)
+    while len(p) % tasa:
+        p.append(0)
+    p[-1] |= 0x80
+    est = [0] * 25
+    for i in range(0, len(p), tasa):
+        bloque = p[i:i + tasa]
+        for j in range(tasa // 8):
+            est[j] ^= int.from_bytes(bloque[j * 8:j * 8 + 8], "little")
+        _keccak_f(est)
+    return b"".join(x.to_bytes(8, "little") for x in est)[:32]
+
+
+# ------------------------------- secp256k1 -------------------------------- #
+_P = 2 ** 256 - 2 ** 32 - 977
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _inv(a: int, m: int) -> int:
+    return pow(a, m - 2, m)
+
+
+def _suma_punto(p, q):
+    if p is None:
+        return q
+    if q is None:
+        return p
+    if p[0] == q[0]:
+        if (p[1] + q[1]) % _P == 0:
+            return None
+        lam = (3 * p[0] * p[0]) % _P * _inv(2 * p[1] % _P, _P) % _P
+    else:
+        lam = (q[1] - p[1]) % _P * _inv((q[0] - p[0]) % _P, _P) % _P
+    x = (lam * lam - p[0] - q[0]) % _P
+    return (x, (lam * (p[0] - x) - p[1]) % _P)
+
+
+def _mul_punto(k: int, p=_G):
+    r = None
+    while k:
+        if k & 1:
+            r = _suma_punto(r, p)
+        p = _suma_punto(p, p)
+        k >>= 1
+    return r
+
+
+def _pub(k: int, comprimida: bool = True) -> bytes:
+    x, y = _mul_punto(k)
+    if comprimida:
+        return bytes([2 + (y & 1)]) + x.to_bytes(32, "big")
+    return x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
+# ------------------------------ Base58 / Bech32 ---------------------------- #
+def b58encode(b: bytes) -> str:
+    n = int.from_bytes(b, "big")
+    s = ""
+    while n:
+        n, r = divmod(n, 58)
+        s = _ALF58[r] + s
+    return "1" * (len(b) - len(b.lstrip(b"\x00"))) + s
+
+
+def b58decode(s: str) -> bytes:
+    n = 0
+    for c in s:
+        n = n * 58 + _ALF58.index(c)
+    cuerpo = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\x00" * (len(s) - len(s.lstrip("1"))) + cuerpo
+
+
+def b58check(payload: bytes) -> str:
+    return b58encode(payload + _sha256(_sha256(payload))[:4])
+
+
+_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_polimod(v):
+    gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    chk = 1
+    for x in v:
+        b = chk >> 25
+        chk = (chk & 0x1ffffff) << 5 ^ x
+        for i in range(5):
+            chk ^= gen[i] if ((b >> i) & 1) else 0
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str):
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def _bech32_checksum(hrp: str, datos, const=1):
+    v = _bech32_hrp_expand(hrp) + list(datos) + [0] * 6
+    mod = _bech32_polimod(v) ^ const
+    return [(mod >> 5 * (5 - i)) & 31 for i in range(6)]
+
+
+def _convertbits(datos, desde: int, hacia: int, pad: bool = True):
+    acc, bits, ret = 0, 0, []
+    maxv = (1 << hacia) - 1
+    for valor in datos:
+        acc = (acc << desde) | valor
+        bits += desde
+        while bits >= hacia:
+            bits -= hacia
+            ret.append((acc >> bits) & maxv)
+    if pad and bits:
+        ret.append((acc << (hacia - bits)) & maxv)
+    return ret
+
+
+def bech32_encode(hrp: str, witver: int, programa: bytes) -> str:
+    datos = [witver] + _convertbits(programa, 8, 5)
+    return hrp + "1" + "".join(_CHARSET[d] for d in datos + _bech32_checksum(hrp, datos))
+
+
+def bech32_valido(hrp: str, texto: str) -> bool:
+    try:
+        t = texto.lower()
+        if not t.startswith(hrp + "1"):
+            return False
+        datos = [_CHARSET.index(c) for c in t.split("1", 1)[1]]
+        return _bech32_polimod(_bech32_hrp_expand(hrp) + datos) == 1
+    except Exception:
+        return False
+
+
+# ---------------------------------- BIP32 --------------------------------- #
+def _bip32_maestro(seed: bytes):
+    import hashlib
+    import hmac as _hmac
+    i = _hmac.new(b"Bitcoin seed", seed, hashlib.sha512).digest()
+    return int.from_bytes(i[:32], "big"), i[32:]
+
+
+def _ckd_priv(k: int, c: bytes, indice: int):
+    import hashlib
+    import hmac as _hmac
+    if indice >= 0x80000000:
+        datos = b"\x00" + k.to_bytes(32, "big") + indice.to_bytes(4, "big")
+    else:
+        datos = _pub(k) + indice.to_bytes(4, "big")
+    i = _hmac.new(c, datos, hashlib.sha512).digest()
+    return (int.from_bytes(i[:32], "big") + k) % _N, i[32:]
+
+
+def _derivar_ruta(seed: bytes, ruta: str) -> int:
+    k, c = _bip32_maestro(seed)
+    for parte in ruta.split("/")[1:]:
+        dura = parte.endswith("'") or parte.endswith("h")
+        i = int(parte.rstrip("'h")) + (0x80000000 if dura else 0)
+        k, c = _ckd_priv(k, c, i)
+    return k
+
+
+def semilla_bip39(frase: str, passphrase: str = "") -> bytes:
+    import hashlib
+    f = unicodedata.normalize("NFKD", " ".join(frase.split()))
+    sal = unicodedata.normalize("NFKD", "mnemonic" + (passphrase or ""))
+    return hashlib.pbkdf2_hmac("sha512", f.encode(), sal.encode(), 2048)
+
+
+# ------------------------------- Direcciones ------------------------------- #
+def _eip55(hex40: str) -> str:
+    a = hex40.lower().replace("0x", "")
+    h = keccak256(a.encode()).hex()
+    return "0x" + "".join(c.upper() if (c.isalpha() and int(h[i], 16) >= 8) else c
+                          for i, c in enumerate(a))
+
+
+def dir_eth(priv: int) -> str:
+    return _eip55(keccak256(_pub(priv, False))[-20:].hex())
+
+
+def dir_btc(priv: int, tipo: str = "legacy") -> str:
+    pub = _pub(priv)
+    if tipo == "legacy":
+        return b58check(b"\x00" + _hash160(pub))
+    if tipo == "segwit":
+        return b58check(b"\x05" + _hash160(pub))
+    return bech32_encode("bc", 0, _hash160(pub))
+
+
+def dir_ltc(priv: int, tipo: str = "legacy") -> str:
+    pub = _pub(priv)
+    if tipo == "legacy":
+        return b58check(b"\x30" + _hash160(pub))
+    return bech32_encode("ltc", 0, _hash160(pub))
+
+
+def dir_trx(priv: int) -> str:
+    return b58check(b"\x41" + keccak256(_pub(priv, False))[-20:])
