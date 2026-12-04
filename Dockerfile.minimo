@@ -1,0 +1,20 @@
+# Imagen mínima: solo Python, ~150 MB, sin escáneres externos.
+# Para usarla, en render.yaml cambia dockerfilePath a ./Dockerfile.minimo
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    SENTINEL_HOST=0.0.0.0 \
+    SENTINEL_DATA=/data \
+    PORT=8000
+
+WORKDIR /app
+COPY sentinel.py /app/sentinel.py
+RUN mkdir -p /data
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request,sys; \
+sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+__import__('os').environ.get('PORT','8000')+'/salud',timeout=4).status==200 else 1)"
+
+CMD ["python", "/app/sentinel.py"]
