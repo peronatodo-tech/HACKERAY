@@ -1,0 +1,42 @@
+# Alternativa sin Docker (renombrar a render.yaml). Sin escáneres externos.
+services:
+  - type: web
+    name: sentinel
+    runtime: python
+    plan: standard
+    region: frankfurt
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python sentinel.py"
+    healthCheckPath: /salud
+    autoDeploy: true
+
+    disk:
+      name: sentinel-data
+      mountPath: /data
+      sizeGB: 2
+
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.6"
+      - key: SENTINEL_HOST
+        value: "0.0.0.0"
+      - key: SENTINEL_DATA
+        value: "/data"
+      - key: SENTINEL_USER
+        sync: false
+      - key: SENTINEL_PASS
+        sync: false
+      - key: SENTINEL_SCOPE
+        sync: false
+      - key: SENTINEL_API_KEY
+        sync: false
+      - key: SENTINEL_MODEL
+        value: gpt-4o-mini
+      - key: SENTINEL_BASE_URL
+        value: https://api.openai.com/v1
+      - key: SENTINEL_ALCANCE_ESTRICTO
+        value: "0"
+      - key: SENTINEL_MAX_PASOS
+        value: "400"
+      - key: SENTINEL_PRESUPUESTO
+        value: "200000"
