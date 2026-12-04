@@ -4642,7 +4642,6 @@ def _postex_html() -> str:
 
 
 HERRAMIENTAS = {
-    "sh": t_sh,
     "http_request": t_http_request,
     "api_libre": t_api_libre,
     "rpc_eth": t_rpc_eth,
@@ -4770,8 +4769,7 @@ def _f(nombre, desc, props, req):
 
 
 TOOLS = [
-    _f("sh", "Ejecuta un comando de shell en el servidor (git, ls, python...) y devuelve la salida.", {"cmd": {"type": "string"}, "cwd": {"type": "string"}, "plazo": {"type": "integer"}}, ["cmd"]),
-        _f("http_request", "Hace una petición HTTP a una URL y devuelve estado, "
+    _f("http_request", "Hace una petición HTTP a una URL y devuelve estado, "
        "cabeceras y extracto del cuerpo. Úsala para inspeccionar respuestas.",
        {"url": {"type": "string"}, "metodo": {"type": "string",
         "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD",
@@ -6625,24 +6623,6 @@ def _do_get_puente(self):
 
 Handler.do_GET = _do_get_puente
 print("[puente] enganchado")
-
-def t_sh(cmd: str, cwd: str = "", plazo: int = 180) -> dict:
-    """Ejecuta un comando de shell en el servidor y devuelve salida y codigo."""
-    import subprocess
-    c = (cmd or "").strip()
-    if not c:
-        return {"error": "comando vacio"}
-    try:
-        r = subprocess.run(["/bin/sh", "-c", c], cwd=(cwd or "/app"),
-                           capture_output=True, text=True, errors="replace",
-                           timeout=max(5, min(900, int(plazo or 180))))
-    except subprocess.TimeoutExpired:
-        return {"error": "timeout %ss" % plazo, "cmd": c}
-    except Exception as e:
-        return {"error": "%s: %s" % (type(e).__name__, str(e)[:200]), "cmd": c}
-    return {"cmd": c, "codigo": r.returncode, "salida": (r.stdout or "")[-20000:],
-            "stderr": (r.stderr or "")[-4000:]}
-
 
 if __name__ == "__main__":
     main()
