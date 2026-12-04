@@ -1,0 +1,46 @@
+# SENTINEL 3.1 - Render plan standard: 2 GB, disco 2 GB, sin límites de alcance.
+services:
+  - type: web
+    name: sentinel
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    region: frankfurt
+    healthCheckPath: /salud
+    autoDeploy: true
+
+    disk:
+      name: sentinel-data
+      mountPath: /data
+      sizeGB: 2
+
+    envVars:
+      - key: SENTINEL_HOST
+        value: 0.0.0.0
+      - key: SENTINEL_DATA
+        value: /data
+      - key: SENTINEL_USER
+        sync: false
+      - key: SENTINEL_PASS
+        sync: false
+      - key: SENTINEL_SCOPE
+        sync: false
+      - key: SENTINEL_API_KEY
+        sync: false
+      - key: SENTINEL_BASE_URL
+        value: https://api.openai.com/v1
+      - key: SENTINEL_MODEL
+        value: gpt-4o-mini
+      # --- sin cortapisas ---
+      - key: SENTINEL_ALCANCE_ESTRICTO
+        value: "0"
+      - key: SENTINEL_PERMITIR_TODO
+        value: "1"
+      - key: SENTINEL_MAX_PASOS
+        value: "400"
+      - key: SENTINEL_PRESUPUESTO
+        value: "200000"
+      - key: SENTINEL_HILOS
+        value: "12"
+      - key: SENTINEL_RETARDO
+        value: "0"
