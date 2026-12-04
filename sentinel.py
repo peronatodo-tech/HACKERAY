@@ -1106,3 +1106,1067 @@ def dir_ltc(priv: int, tipo: str = "legacy") -> str:
 
 def dir_trx(priv: int) -> str:
     return b58check(b"\x41" + keccak256(_pub(priv, False))[-20:])
+# ----------------------------- APIs públicas ------------------------------- #
+_API_PERMITIDAS = {
+    "blockstream.info", "litecoinspace.org", "mempool.space", "api.binance.com",
+    "api.coingecko.com", "ethereum-rpc.publicnode.com", "eth.drpc.org",
+    "services.nvd.nist.gov", "cve.circl.lu", "web.archive.org", "crt.sh",
+    "dns.google", "cloudflare-dns.com", "api.blockcypher.com",
+    "ip-api.com", "internetdb.shodan.io", "html.duckduckgo.com",
+}
+_CONTADOR_API = {"n": 0}
+
+
+def _api_json(url: str, datos: bytes | None = None, plazo: int = 20):
+    """GET/POST JSON contra APIs públicas de la lista blanca (no arbitrable
+    por el modelo: las URLs las construye el propio código)."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host not in _API_PERMITIDAS:
+        raise ErrorHerramienta("API no permitida: " + host)
+    _CONTADOR_API["n"] += 1
+    if _CONTADOR_API["n"] > 2_000_000:
+        raise ErrorHerramienta("límite de consultas a APIs públicas alcanzado")
+    cab = {"User-Agent": UA, "Accept": "application/json"}
+    if datos is not None:
+        cab["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=datos, headers=cab,
+                                 method="POST" if datos is not None else "GET")
+    with urllib.request.urlopen(req, timeout=plazo, context=_CTX) as r:
+        crudo = r.read(2_000_000).decode("utf-8", "replace").strip()
+    if not crudo:
+        return {}
+    if crudo[0] not in "[{":
+        raise ErrorHerramienta(
+            "%s no devolvió JSON (servicio caído o bloqueado): %s"
+            % (host, crudo[:120].replace("\n", " ")))
+    try:
+        return json.loads(crudo)
+    except Exception as e:
+        raise ErrorHerramienta("JSON inválido de %s: %s" % (host, str(e)[:120]))
+
+
+def _eth_rpc(metodo: str, params: list):
+    cuerpo = json.dumps({"jsonrpc": "2.0", "id": 1, "method": metodo,
+                         "params": params}).encode()
+    ultimo = ""
+    for nodo in ("https://ethereum-rpc.publicnode.com", "https://eth.drpc.org"):
+        try:
+            j = _api_json(nodo, cuerpo)
+            if "result" in j:
+                return j["result"]
+            ultimo = str(j.get("error"))[:160]
+        except Exception as e:
+            ultimo = str(e)[:160]
+    raise ErrorHerramienta("nodo RPC de Ethereum no disponible: " + ultimo)
+
+
+def _precio_usd(simbolo: str):
+    """Precio spot en USD. Binance primero, CoinGecko de respaldo."""
+    sim = simbolo.upper()
+    try:
+        j = _api_json("https://api.binance.com/api/v3/ticker/24hr?symbol=%sUSDT" % sim)
+        return {"usd": float(j["lastPrice"]), "cambio_24h": float(j["priceChangePercent"]),
+                "fuente": "binance"}
+    except Exception:
+        pass
+    ids = {"BTC": "bitcoin", "ETH": "ethereum", "LTC": "litecoin", "TRX": "tron",
+           "BNB": "binancecoin", "SOL": "solana", "XRP": "ripple", "ADA": "cardano",
+           "DOGE": "dogecoin", "DOT": "polkadot", "AVAX": "avalanche-2",
+           "LINK": "chainlink", "MATIC": "matic-network"}
+    cid = ids.get(sim)
+    if not cid:
+        return None
+    try:
+        j = _api_json("https://api.coingecko.com/api/v3/simple/price?ids=%s"
+                      "&vs_currencies=usd&include_24hr_change=true" % cid)
+        d = j.get(cid) or {}
+        return {"usd": float(d["usd"]), "cambio_24h": float(d.get("usd_24h_change") or 0),
+                "fuente": "coingecko"}
+    except Exception:
+        return None
+
+
+# ------------------------------ Herramientas ------------------------------- #
+_BIP39_URL = ("https://raw.githubusercontent.com/bitcoin/bips/master/"
+              "bip-0039/english.txt")
+
+
+def _palabras_bip39():
+    ruta = os.path.join(DATA_DIR, "bip39_english.txt")
+    try:
+        if os.path.isfile(ruta):
+            with open(ruta, encoding="utf-8") as f:
+                w = f.read().split()
+            if len(w) == 2048:
+                return w
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(_BIP39_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=20, context=_CTX) as r:
+            txt = r.read(200_000).decode("utf-8", "replace")
+        w = [x.strip() for x in txt.split() if x.strip()]
+        if len(w) == 2048:
+            try:
+                with open(ruta, "w", encoding="utf-8") as f:
+                    f.write("\n".join(w))
+            except Exception:
+                pass
+            return w
+    except Exception:
+        pass
+    return None
+
+
+def _tiempo_humano(seg: float) -> str:
+    if seg == float("inf"):
+        return "prácticamente imposible"
+    año = 365.25 * 24 * 3600
+    if seg < 60:
+        return "%.1f segundos" % seg
+    if seg < 3600:
+        return "%.1f minutos" % (seg / 60)
+    if seg < 86400:
+        return "%.1f horas" % (seg / 3600)
+    if seg < año:
+        return "%.1f días" % (seg / 86400)
+    y = seg / año
+    if y < 1e6:
+        return "%.0f años" % y
+    return "%.2e años" % y
+
+
+def t_bip39_analizar(frase: str, passphrase: str = "") -> dict:
+    """Audita una semilla BIP39: estructura, checksum, entropía real, patrones
+    débiles y coste de derivación. No devuelve la semilla ni la clave derivada."""
+    palabras = " ".join((frase or "").split()).lower().split(" ")
+    n = len(palabras)
+    salida = {"palabras": n, "valida_estructura": n in (12, 15, 18, 21, 24),
+              "avisos": [], "recomendaciones": []}
+    if not salida["valida_estructura"]:
+        salida["avisos"].append(
+            "una semilla BIP39 tiene 12, 15, 18, 21 o 24 palabras; esta tiene %d" % n)
+        return salida
+    bits = n * 11 * 32 // 33
+    salida["bits_entropia_nominales"] = bits
+    salida["fuerza"] = ("muy baja" if bits < 128 else "aceptable (128 bits)"
+                        if bits == 128 else "buena (%d bits)" % bits)
+    repetidas = len(palabras) - len(set(palabras))
+    if repetidas:
+        salida["avisos"].append("%d palabra(s) repetida(s)" % repetidas)
+    sequia = sum(1 for a, b in zip(palabras, palabras[1:]) if a == b)
+    if sequia:
+        salida["avisos"].append("hay palabras iguales consecutivas")
+    comunes = {"abandon", "test", "hello", "bitcoin", "password", "seed",
+               "crypto", "wallet", "secret", "money", "hola", "prueba"}
+    golpe = [w for w in palabras if w in comunes]
+    if golpe:
+        salida["avisos"].append("palabras típicas de ejemplo/PRUEBA: "
+                                + ", ".join(sorted(set(golpe))))
+    lista = _palabras_bip39()
+    if lista:
+        indice = {w: i for i, w in enumerate(lista)}
+        faltan = [w for w in palabras if w not in indice]
+        if faltan:
+            salida["avisos"].append("palabras que no existen en BIP39 inglés: "
+                                    + ", ".join(faltan))
+            salida["checksum"] = "no comprobable (hay palabras inválidas)"
+        else:
+            nums = [indice[w] for w in palabras]
+            ent = 0
+            for x in nums:
+                ent = (ent << 11) | x
+            total = n * 11
+            cs = total - bits
+            checksum = ent & ((1 << cs) - 1)
+            entidad = ent >> cs
+            import hashlib
+            h = hashlib.sha256(entidad.to_bytes(bits // 8, "big")).digest()
+            esperado = h[0] >> (8 - cs)
+            salida["checksum"] = "correcto" if checksum == esperado else "INCORRECTO"
+            if checksum != esperado:
+                salida["avisos"].append(
+                    "checksum incorrecto: la semilla está mal copiada o no es BIP39")
+            salida["indices_consecutivos"] = sum(
+                1 for a, b in zip(nums, nums[1:]) if b == a + 1)
+            if salida["indices_consecutivos"] > 2:
+                salida["avisos"].append("muchos índices consecutivos (típico de prueba)")
+    else:
+        salida["checksum"] = "no comprobable (sin lista de palabras y sin Internet)"
+    t0 = time.time()
+    derivada = semilla_bip39(" ".join(palabras), passphrase)
+    salida["ms_derivacion_pbkdf2"] = round((time.time() - t0) * 1000, 2)
+    salida["huella_sha256_semilla"] = _sha256(derivada).hex()[:16]
+    salida["nota_huella"] = ("huella para comparar dos copias de la misma semilla; "
+                             "no permite reconstruirla")
+    if passphrase:
+        salida["passphrase"] = "presente (no se muestra)"
+    else:
+        salida["passphrase"] = "ninguna"
+        salida["recomendaciones"].append(
+            "una passphrase BIP39 (25ª palabra) añade una capa real: sin ella la "
+            "semilla sola abre la cartera")
+    salida["recomendaciones"].append(
+        "nunca escribas la semilla en un chat, una web, una foto o la nube")
+    return salida
+
+
+def t_bip39_derivar(frase: str, passphrase: str = "", cuentas: int = 3) -> dict:
+    """Deriva direcciones públicas (BTC/ETH/LTC) de una semilla, para comprobar
+    a qué cartera corresponde. Solo devuelve direcciones."""
+    cuentas = max(1, min(2000, int(cuentas or 3)))
+    palabras = " ".join((frase or "").split()).lower()
+    if len(palabras.split(" ")) not in (12, 15, 18, 21, 24):
+        return {"error": "la frase no tiene un número válido de palabras BIP39"}
+    seed = semilla_bip39(palabras, passphrase)
+    filas = []
+    for i in range(cuentas):
+        filas.append({
+            "indice": i,
+            "btc_legacy": dir_btc(_derivar_ruta(seed, "m/44'/0'/0'/0/%d" % i), "legacy"),
+            "btc_segwit": dir_btc(_derivar_ruta(seed, "m/49'/0'/0'/0/%d" % i), "segwit"),
+            "btc_bech32": dir_btc(_derivar_ruta(seed, "m/84'/0'/0'/0/%d" % i), "bech32"),
+            "eth": dir_eth(_derivar_ruta(seed, "m/44'/60'/0'/0/%d" % i)),
+            "ltc": dir_ltc(_derivar_ruta(seed, "m/44'/2'/0'/0/%d" % i), "legacy"),
+        })
+    return {"cuentas": filas,
+            "nota": "direcciones públicas; compáralas con las de tu cartera real"}
+
+
+def _tipo_direccion(d: str) -> str:
+    d = (d or "").strip()
+    if re.match(r"^0x[0-9a-fA-F]{40}$", d):
+        return "eth"
+    if d.lower().startswith("bc1"):
+        return "btc_bech32"
+    if d.lower().startswith("ltc1"):
+        return "ltc_bech32"
+    if re.match(r"^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$", d):
+        return "btc"
+    if re.match(r"^[LM][a-km-zA-HJ-NP-Z1-9]{25,34}$", d):
+        return "ltc"
+    if re.match(r"^T[1-9A-HJ-NP-Za-km-z]{33}$", d):
+        return "trx"
+    return "desconocido"
+
+
+def t_direccion_cripto(direccion: str) -> dict:
+    """Inspecciona una dirección pública: valida formato/checksum, saldo y
+    número de transacciones. No pide claves ni firma nada."""
+    d = (direccion or "").strip()
+    tipo = _tipo_direccion(d)
+    salida = {"direccion": d, "tipo": tipo, "valido": False}
+    if tipo == "desconocido":
+        salida["error"] = "formato no reconocido (BTC, LTC, ETH o TRX)"
+        return salida
+    if tipo == "eth":
+        cuerpo = d[2:]
+        salida["valido"] = (_eip55(cuerpo) == "0x" + cuerpo
+                            or cuerpo == cuerpo.lower() or cuerpo == cuerpo.upper())
+        salida["checksum_eip55"] = "correcto" if salida["valido"] else "no coincide"
+        try:
+            wei = int(_eth_rpc("eth_getBalance", [d, "latest"]), 16)
+            nonce = int(_eth_rpc("eth_getTransactionCount", [d, "latest"]), 16)
+            codigo = _eth_rpc("eth_getCode", [d, "latest"]) or "0x"
+            saldo = wei / 1e18
+            salida.update({"saldo": saldo, "moneda": "ETH",
+                           "transacciones_enviadas": nonce,
+                           "es_contrato": len(codigo) > 2,
+                           "bytes_bytecode": max(0, (len(codigo) - 2) // 2)})
+            p = _precio_usd("ETH")
+            if p:
+                salida["usd_estimado"] = round(saldo * p["usd"], 2)
+                salida["precio_eth_usd"] = p["usd"]
+        except Exception as e:
+            salida["error_consulta"] = str(e)[:200]
+        return salida
+    if tipo in ("btc_bech32", "ltc_bech32"):
+        hrp = "bc" if tipo == "btc_bech32" else "ltc"
+        salida["valido"] = bech32_valido(hrp, d)
+    else:
+        try:
+            crudo = b58decode(d)
+            salida["valido"] = (_sha256(_sha256(crudo[:-4]))[:4] == crudo[-4:])
+            salida["prefijo_version"] = crudo[0]
+        except Exception:
+            salida["valido"] = False
+    base = ("https://litecoinspace.org" if "ltc" in tipo
+            else "https://blockstream.info")
+    try:
+        j = _api_json(base + "/api/address/" + urllib.parse.quote(d))
+        cs = j.get("chain_stats") or {}
+        ms = j.get("mempool_stats") or {}
+        recibido = cs.get("funded_txo_sum", 0) + ms.get("funded_txo_sum", 0)
+        gastado = cs.get("spent_txo_sum", 0) + ms.get("spent_txo_sum", 0)
+        saldo = (recibido - gastado) / 1e8
+        salida.update({"saldo": saldo, "moneda": "LTC" if "ltc" in tipo else "BTC",
+                       "transacciones": cs.get("tx_count", 0) + ms.get("tx_count", 0),
+                       "recibido_total": recibido / 1e8})
+        p = _precio_usd(salida["moneda"])
+        if p:
+            salida["usd_estimado"] = round(saldo * p["usd"], 2)
+            salida["precio_usd"] = p["usd"]
+    except Exception as e:
+        salida["error_consulta"] = str(e)[:200]
+    return salida
+
+
+def t_tx_cripto(txid: str) -> dict:
+    """Consulta una transacción por su hash (BTC/LTC/ETH): estado, valor,
+    comisión y confirmaciones. Solo lectura."""
+    t = (txid or "").strip()
+    if re.match(r"^0x[0-9a-fA-F]{64}$", t):
+        try:
+            j = _eth_rpc("eth_getTransactionByHash", [t])
+            if not j:
+                return {"txid": t, "error": "no encontrada en la cadena"}
+            rec = _eth_rpc("eth_getTransactionReceipt", [t]) or {}
+            bloque = int(j["blockNumber"], 16) if j.get("blockNumber") else None
+            actual = int(_eth_rpc("eth_blockNumber", []), 16)
+            return {"txid": t, "cadena": "ethereum", "de": j.get("from"),
+                    "a": j.get("to"),
+                    "valor_eth": int(j.get("value", "0x0"), 16) / 1e18,
+                    "gas": int(j.get("gas", "0x0"), 16),
+                    "gas_price_gwei": int(j.get("gasPrice", "0x0"), 16) / 1e9,
+                    "bloque": bloque, "estado": rec.get("status"),
+                    "confirmaciones": (actual - bloque) if bloque else 0}
+        except Exception as e:
+            return {"txid": t, "error": str(e)[:200]}
+    if not re.match(r"^[0-9a-fA-F]{64}$", t):
+        return {"error": "hash no válido (64 hex, con o sin 0x)"}
+    ultimo = ""
+    for base, cadena in (("https://blockstream.info", "bitcoin"),
+                         ("https://litecoinspace.org", "litecoin")):
+        try:
+            j = _api_json(base + "/api/tx/" + t)
+            st = _api_json(base + "/api/tx/" + t + "/status")
+            return {"txid": t, "cadena": cadena,
+                    "confirmada": st.get("confirmed"),
+                    "bloque": st.get("block_height"),
+                    "valor_btc": sum(v.get("value", 0) for v in j.get("vout", [])) / 1e8,
+                    "comision_btc": (j.get("fee") or 0) / 1e8,
+                    "entradas": len(j.get("vin", [])),
+                    "salidas": len(j.get("vout", []))}
+        except Exception as e:
+            ultimo = str(e)[:120]
+    return {"txid": t, "error": "no encontrada en BTC/LTC: " + ultimo}
+
+
+def t_contrato_eth(direccion: str) -> dict:
+    """Comprueba si una dirección Ethereum es contrato o cartera, su tamaño de
+    bytecode y su saldo. Útil para detectar tokens/trampas."""
+    d = (direccion or "").strip()
+    if not re.match(r"^0x[0-9a-fA-F]{40}$", d):
+        return {"error": "dirección ETH no válida"}
+    try:
+        codigo = _eth_rpc("eth_getCode", [d, "latest"]) or "0x"
+        wei = int(_eth_rpc("eth_getBalance", [d, "latest"]), 16)
+        nonce = int(_eth_rpc("eth_getTransactionCount", [d, "latest"]), 16)
+    except Exception as e:
+        return {"direccion": d, "error": str(e)[:200]}
+    bytes_codigo = max(0, (len(codigo) - 2) // 2)
+    salida = {"direccion": d, "es_contrato": bytes_codigo > 0,
+              "bytes_bytecode": bytes_codigo, "saldo_eth": wei / 1e18,
+              "nonce": nonce,
+              "checksum_eip55": "correcto" if _eip55(d[2:]) == d else "no coincide"}
+    if bytes_codigo:
+        salida["nota"] = ("es un contrato: revisa en un explorador si está verificado "
+                          "antes de interactuar")
+    return salida
+
+
+def t_precio_cripto(simbolos: str = "BTC,ETH") -> dict:
+    """Precio spot y variación 24h de una o varias monedas (BTC, ETH, LTC...)."""
+    lista = [s.strip().upper() for s in str(simbolos).replace(" ", ",").split(",")
+             if s.strip()][:6]
+    salida = {}
+    for s in lista:
+        p = _precio_usd(s)
+        salida[s] = p or {"error": "sin datos para " + s}
+    return {"precios": salida}
+
+
+def t_keystore_auditar(keystore: str) -> dict:
+    """Audita un keystore V3 de Ethereum (JSON) SIN descifrarlo: dice qué KDF
+    usa y si su coste es fuerte o débil frente a fuerza bruta."""
+    try:
+        j = json.loads(keystore) if isinstance(keystore, str) else dict(keystore)
+    except Exception as e:
+        return {"error": "JSON no válido: %s" % str(e)[:120]}
+    c = j.get("crypto") or j.get("Crypto") or {}
+    kdf = (c.get("kdf") or "").lower()
+    salida = {"version": j.get("version"), "direccion": j.get("address"),
+              "kdf": kdf or "desconocido", "cipher": c.get("cipher")}
+    if kdf == "scrypt":
+        p = c.get("kdfparams") or {}
+        n = int(p.get("n") or 0)
+        salida.update({"n": n, "r": p.get("r"), "p": p.get("p"),
+                       "memoria_mb": round(128 * n * int(p.get("r") or 1) / 1e6, 1)})
+        if n >= 262144:
+            salida["fuerza"] = "fuerte"
+        elif n >= 131072:
+            salida["fuerza"] = "aceptable"
+        elif n >= 4096:
+            salida["fuerza"] = "débil para 2026"
+        else:
+            salida["fuerza"] = "MUY débil: se rompe por fuerza bruta"
+    elif kdf == "pbkdf2":
+        p = c.get("kdfparams") or {}
+        it = int(p.get("c") or 0)
+        salida.update({"iteraciones": it, "prf": p.get("prf")})
+        salida["fuerza"] = ("fuerte" if it >= 262144 else
+                            "aceptable" if it >= 100000 else "débil")
+    else:
+        salida["fuerza"] = "desconocida"
+    salida["recomendacion"] = ("guarda este archivo junto a una contraseña larga y "
+                               "única; el keystore solo es tan fuerte como ella")
+    return salida
+
+
+def t_entropia_analizar(texto: str) -> dict:
+    """Mide la entropía real de una contraseña o frase y estima cuánto tardaría
+    en romperse por fuerza bruta offline."""
+    import math
+    t = texto or ""
+    if not t:
+        return {"error": "texto vacío"}
+    from collections import Counter
+    freq = Counter(t)
+    shannon = -sum((c / len(t)) * math.log2(c / len(t)) for c in freq.values())
+    clases = sum([any(ch.islower() for ch in t), any(ch.isupper() for ch in t),
+                  any(ch.isdigit() for ch in t), any(not ch.isalnum() for ch in t)])
+    alfabeto = 26 * (clases >= 1) + 26 * (clases >= 2) + 10 * (clases >= 3) + \
+        33 * (clases >= 4)
+    alfabeto = max(alfabeto, 2)
+    bits_totales = len(t) * math.log2(alfabeto)
+    intentos = 2 ** bits_totales
+    seg = intentos / 1e10  # GPU offline ~10.000 M intentos/s
+    return {"longitud": len(t), "entropia_shannon_bits_por_caracter": round(shannon, 2),
+            "clases_de_caracteres": clases, "alfabeto_estimado": alfabeto,
+            "bits_totales_estimados": round(bits_totales, 1),
+            "tiempo_fuerza_bruta_offline": _tiempo_humano(seg),
+            "veredicto": ("muy débil" if bits_totales < 40 else "débil"
+                          if bits_totales < 60 else "aceptable" if bits_totales < 80
+                          else "fuerte"),
+            "nota": "estimación teórica; los diccionarios rompen mucho antes"}
+
+
+_PATRONES_HASH = [
+    (r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$", "bcrypt", 3200),
+    (r"^\$argon2(id|i|d)\$", "argon2", 3400),
+    (r"^\$6\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$", "sha512-crypt", 1800),
+    (r"^\$5\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{43}$", "sha256-crypt", 7400),
+    (r"^\$1\$[./A-Za-z0-9]{1,8}\$[./A-Za-z0-9]{22}$", "md5-crypt", 500),
+    (r"^[a-f0-9]{32}$", "MD5 / NTLM / MD4 (32 hex)", 0),
+    (r"^[a-f0-9]{40}$", "SHA1 (40 hex)", 100),
+    (r"^[a-f0-9]{56}$", "SHA224 (56 hex)", 1300),
+    (r"^[a-f0-9]{64}$", "SHA256 (64 hex)", 1400),
+    (r"^[a-f0-9]{96}$", "SHA384 (96 hex)", 10800),
+    (r"^[a-f0-9]{128}$", "SHA512 (128 hex)", 1700),
+    (r"^\$pbkdf2-sha256\$", "PBKDF2-SHA256", 10900),
+]
+
+
+def t_hash_identificar(hash_: str) -> dict:
+    """Identifica el tipo probable de un hash y el modo de hashcat."""
+    h = (hash_ or "").strip()
+    cand = [{"tipo": nombre, "hashcat": modo} for pat, nombre, modo in _PATRONES_HASH
+            if re.match(pat, h, re.I)]
+    if re.match(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$", h):
+        cand.append({"tipo": "JWT", "hashcat": "16500 (si es HS256)"})
+    if h.startswith("0x") and re.match(r"^0x[0-9a-f]{64}$", h, re.I):
+        cand.append({"tipo": "hash de transacción Ethereum", "hashcat": None})
+    return {"hash": h[:120], "longitud": len(h),
+            "candidatos": cand or [{"tipo": "desconocido"}],
+            "nota": "identificar no es romper: usa hash_crack para probarlo"}
+
+
+def t_hash_calcular(texto: str, algoritmos: str = "sha256,md5") -> dict:
+    """Calcula hashes y codificaciones de un texto (para comparar, no para atacar)."""
+    import base64
+    import hashlib
+    algos = [a.strip().lower() for a in str(algoritmos).split(",") if a.strip()][:8]
+    d = (texto or "").encode()
+    salida = {}
+    for a in algos:
+        try:
+            if a == "keccak256":
+                salida[a] = keccak256(d).hex()
+            elif a == "hash160":
+                salida[a] = _hash160(d).hex()
+            elif a in ("base64", "b64"):
+                salida["base64"] = base64.b64encode(d).decode()
+            elif a == "hex":
+                salida["hex"] = d.hex()
+            else:
+                salida[a] = hashlib.new(a, d).hexdigest()
+        except Exception as e:
+            salida[a] = "error: %s" % e
+    return {"texto_longitud": len(texto or ""), "resultados": salida}
+
+
+_SECRETOS_DEBILES = [
+    "secret", "password", "123456", "changeme", "jwt", "jwtsecret", "clave",
+    "secretkey", "supersecret", "admin", "test", "dev", "development",
+    "your-256-bit-secret", "mysecret", "token", "api", "app", "llave",
+    "secreto", "1234567890", "qwerty", "default", "s3cr3t", "hola123",
+]
+
+
+def t_jwt_analizar(token: str, secreto: str = "") -> dict:
+    """Analiza un JWT: cabecera, claims, caducidad y debilidades típicas
+    (alg=none, HS256 con secreto débil, sin exp)."""
+    import base64
+    import hashlib
+    import hmac as _hmac
+    t = (token or "").strip()
+    if t.lower().startswith("bearer "):
+        t = t[7:].strip()
+    partes = t.split(".")
+    if len(partes) < 2:
+        return {"error": "no parece un JWT"}
+
+    def b64d(s):
+        return json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode())
+
+    try:
+        cab = b64d(partes[0])
+        cue = b64d(partes[1]) if len(partes) > 1 else {}
+    except Exception as e:
+        return {"error": "no se pudo decodificar: %s" % str(e)[:120]}
+    salida = {"cabecera": cab, "claims": cue, "avisos": []}
+    alg = str(cab.get("alg", "")).upper()
+    if alg == "NONE":
+        salida["avisos"].append("alg=none: firma ausente, se puede falsear el token")
+    if alg.startswith("HS"):
+        if secreto:
+            esperado = _hmac.new(secreto.encode(),
+                                 (partes[0] + "." + partes[1]).encode(),
+                                 hashlib.sha256).digest()
+            real = base64.urlsafe_b64decode(partes[2] + "=" * (-len(partes[2]) % 4)) \
+                if len(partes) > 2 else b""
+            salida["secreto_correcto"] = (esperado == real)
+        else:
+            for s in _SECRETOS_DEBILES:
+                esperado = _hmac.new(s.encode(), (partes[0] + "." + partes[1]).encode(),
+                                     hashlib.sha256).digest()
+                real = base64.urlsafe_b64decode(partes[2] + "=" * (-len(partes[2]) % 4)) \
+                    if len(partes) > 2 else b""
+                if esperado == real:
+                    salida["avisos"].append("secreto HS256 DÉBIL encontrado: '%s'" % s)
+                    break
+    ahora = int(time.time())
+    if "exp" in cue:
+        salida["caduca_en"] = "%d s" % (int(cue["exp"]) - ahora)
+        salida["caducado"] = int(cue["exp"]) < ahora
+    else:
+        salida["avisos"].append("sin claim exp: el token no caduca nunca")
+    if cab.get("typ", "").lower() != "jwt":
+        salida["avisos"].append("cabecera typ inusual: %s" % cab.get("typ"))
+    return salida
+
+
+def t_semilla_tiempo(bits: int = 128, hashrate: float = 0) -> dict:
+    """Calcula el tiempo de romper una semilla de N bits con la potencia real
+    de la red Bitcoin (o la que indiques)."""
+    import math
+    bits = max(1, min(512, int(bits or 128)))
+    fuente = "indicado"
+    if not hashrate:
+        try:
+            j = _api_json("https://mempool.space/api/v1/mining/hashrate/3d")
+            hashrate = float(j.get("currentHashrate") or 0)
+            fuente = "mempool.space (red Bitcoin ahora)"
+        except Exception:
+            hashrate = 9.7e20
+            fuente = "constante de referencia"
+    if hashrate <= 0:
+        return {"error": "hashrate no válido"}
+    combinaciones = 2 ** bits
+    seg = combinaciones / hashrate
+    años = seg / (365.25 * 24 * 3600)
+    return {"bits": bits, "combinaciones": "%.3e" % combinaciones,
+            "hashrate_hs": "%.3e" % hashrate, "fuente_hashrate": fuente,
+            "tiempo_medio": _tiempo_humano(seg / 2),
+            "años": "%.3e" % años,
+            "comparacion": ("más que la edad del universo (1.38e10 años)"
+                            if años > 1.38e10 else "menos que la edad del universo"),
+            "nota": "media de 2^(bits-1) intentos; la ventaja de un atacante real "
+                    "no cambia el orden de magnitud"}
+
+
+# --------------------------------------------------------------------------- #
+# MÓDULO WEB 2 - superficie, inyección, OSINT, notas y calculadora
+# --------------------------------------------------------------------------- #
+
+
+def _doh(nombre: str, tipo: str = "A", plazo: int = 12) -> list:
+    """Consulta DNS por DoH (Google). Devuelve lista de valores."""
+    url = "https://dns.google/resolve?name=%s&type=%s" % (
+        urllib.parse.quote(nombre), urllib.parse.quote(tipo))
+    try:
+        j = _api_json(url, plazo=plazo)
+    except Exception:
+        return []
+    return [a.get("data") for a in (j.get("Answer") or []) if a.get("data")]
+
+
+def _con_tiempo(fn, *a, **kw):
+    t0 = time.time()
+    r = fn(*a, **kw)
+    if isinstance(r, dict):
+        r.setdefault("ms", int((time.time() - t0) * 1000))
+    return r
+
+
+def t_tecnologia(url: str) -> dict:
+    """Huella del stack: servidor, framework, CDN, cookies y generadores."""
+    r = peticion(url)
+    if r["error"]:
+        return {"url": url, "error": r["error"]}
+    cab = r["cabeceras"]
+    texto = r["texto"][:200000]
+    pistas = []
+    señales = {
+        "wordpress": ["wp-content", "wp-includes"], "next.js": ["__NEXT_DATA__", "_next/"],
+        "react": ["react", "data-reactroot"], "vue": ["vue.js", "data-v-"],
+        "angular": ["ng-version", "angular"], "shopify": ["cdn.shopify.com", "Shopify"],
+        "cloudflare": ["cdnjs.cloudflare.com", "__cf"], "jquery": ["jquery"],
+        "bootstrap": ["bootstrap.min"], "laravel": ["laravel", "XSRF-TOKEN"],
+        "django": ["csrfmiddlewaretoken"], "graphql": ["graphql"],
+    }
+    bajo = texto.lower()
+    for tech, marcas in señales.items():
+        if any(m.lower() in bajo for m in marcas):
+            pistas.append(tech)
+    if "server" in cab:
+        pistas.append("servidor: " + str(cab["server"])[:60])
+    if "x-powered-by" in cab:
+        pistas.append("powered-by: " + str(cab["x-powered-by"])[:60])
+    if "cf-ray" in cab:
+        pistas.append("CDN: Cloudflare")
+    if "x-vercel-id" in cab:
+        pistas.append("hosting: Vercel")
+    if "x-amz-cf-id" in cab:
+        pistas.append("CDN: CloudFront")
+    metas = re.findall(r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']+)',
+                       texto, re.I)
+    cookies = re.findall(r"set-cookie:\s*([^=]+)=", str(cab), re.I)
+    return {"url": url, "codigo": r["codigo"], "tecnologias": sorted(set(pistas)),
+            "generadores": metas[:5], "cookies": cookies[:10],
+            "titulo": (re.search(r"<title[^>]*>(.*?)</title>", texto, re.S | re.I)
+                       or [None, ""])[1].strip()[:120]}
+
+
+def t_robots(url: str) -> dict:
+    """Lee robots.txt, sitemap.xml y security.txt de un sitio."""
+    base = url.rstrip("/")
+    salida = {}
+    for ruta, clave in (("/robots.txt", "robots"), ("/sitemap.xml", "sitemap"),
+                        ("/.well-known/security.txt", "security")):
+        r = peticion(base + ruta)
+        if r["error"] or r["codigo"] != 200:
+            salida[clave] = {"codigo": r["codigo"], "existe": False}
+            continue
+        t = r["texto"]
+        if clave == "robots":
+            dis = [l.split(":", 1)[1].strip() for l in t.splitlines()
+                   if l.lower().startswith("disallow:") and l.split(":", 1)[1].strip()]
+            salida[clave] = {"existe": True, "disallow": dis[:60],
+                             "sitemaps": re.findall(r"(?i)sitemap:\s*(\S+)", t)[:10]}
+        elif clave == "sitemap":
+            salida[clave] = {"existe": True,
+                             "urls": re.findall(r"<loc>\s*([^<\s]+)", t)[:40]}
+        else:
+            salida[clave] = {"existe": True, "texto": t[:600]}
+    return {"base": base, **salida}
+
+
+_EXPUESTOS = [
+    ("/.env", ["APP_KEY=", "DB_PASSWORD", "API_KEY", "SECRET_KEY"]),
+    ("/.git/HEAD", ["ref:", "refs/heads"]),
+    ("/.git/config", ["[core]", "repositoryformatversion"]),
+    ("/backup.zip", ["PK\x03\x04"]),
+    ("/backup.sql", ["INSERT INTO", "CREATE TABLE"]),
+    ("/db.sql", ["INSERT INTO", "CREATE TABLE"]),
+    ("/.DS_Store", ["Bud1"]),
+    ("/phpinfo.php", ["PHP Version", "phpinfo()"]),
+    ("/server-status", ["Apache Server Status"]),
+    ("/actuator/env", ["propertySources", "systemProperties"]),
+    ("/package.json", ['"dependencies"', '"name"']),
+    ("/composer.json", ['"require"', '"name"']),
+    ("/wp-config.php.bak", ["DB_PASSWORD", "DB_NAME"]),
+    ("/.svn/entries", ["dir", "svn"]),
+    ("/id_rsa", ["BEGIN OPENSSH PRIVATE KEY", "BEGIN RSA PRIVATE KEY"]),
+    ("/web.config", ["<configuration", "connectionString"]),
+]
+
+
+def t_archivos_expuestos(url_base: str) -> dict:
+    """Busca archivos sensibles mal publicados (.env, .git, backups, claves).
+    Compara con una página inexistente para no dar falsos positivos."""
+    import secrets as _secrets
+    base = url_base.rstrip("/")
+    marca = _secrets.token_hex(4)
+    ref = peticion(base + "/sntl-no-existe-" + marca)
+    ref_len = len(ref["texto"])
+    ref_cod = ref["codigo"]
+    hallados, revisados = [], 0
+    for ruta, marcas in _EXPUESTOS:
+        r = peticion(base + ruta)
+        revisados += 1
+        if r["error"] or r["codigo"] != 200:
+            continue
+        cuerpo = r["texto"]
+        if ref_cod == 200 and abs(len(cuerpo) - ref_len) < 40:
+            continue          # misma "página no encontrada" con otro nombre
+        golpe = [m for m in marcas if m in cuerpo]
+        if not golpe:
+            continue
+        hallados.append({"ruta": ruta, "codigo": 200, "bytes": len(cuerpo),
+                         "marcas": golpe, "extracto": cuerpo[:300]})
+    return {"base": base, "revisados": revisados, "hallados": hallados,
+            "nota": "un 200 con el contenido de la página de error no cuenta como fuga"}
+
+
+_FIRMAS_WAF = {
+    "cloudflare": ["cf-ray", "cf-cache-status", "__cf_bm"],
+    "akamai": ["akamai", "ak-bmsc", "x-akamai"],
+    "imperva/incapsula": ["x-iinfo", "incap_ses", "visid_incap"],
+    "sucuri": ["x-sucuri-id", "sucuri"],
+    "aws waf": ["x-amzn-requestid", "awswaf"],
+    "f5 bigip": ["bigipserver", "x-wa-info"],
+    "barracuda": ["barra_counter_session"],
+    "fortiweb": ["fortiwafsid"],
+    "mod_security": ["mod_security", "modsecurity"],
+    "wordfence": ["wordfence"],
+}
+
+
+def t_waf(url: str) -> dict:
+    """Detecta si hay WAF/CDN delante y si bloquea payloads sospechosos."""
+    normal = peticion(url)
+    if normal["error"]:
+        return {"url": url, "error": normal["error"]}
+    ataque = peticion(url + ("&" if "?" in url else "?") +
+                      "sntl=%3Cscript%3Ealert(1)%3C/script%3E%27%20OR%201%3D1--")
+    detectados = []
+    for waf, marcas in _FIRMAS_WAF.items():
+        blob = (str(normal["cabeceras"]) + str(ataque["cabeceras"])).lower()
+        if any(m in blob for m in marcas):
+            detectados.append(waf)
+    return {"url": url, "waf_probable": detectados,
+            "codigo_normal": normal["codigo"], "codigo_payload": ataque["codigo"],
+            "bloquea": ataque["codigo"] in (403, 406, 419, 429, 503),
+            "nota": "si bloquea, baja el ritmo; si no hay WAF, sé igual de prudente"}
+
+
+_TAKEOVER = {
+    "github.io": "GitHub Pages", "herokuapp.com": "Heroku",
+    "netlify.app": "Netlify", "vercel.app": "Vercel", "now.sh": "Vercel",
+    "azurewebsites.net": "Azure", "cloudfront.net": "CloudFront",
+    "s3.amazonaws.com": "S3", "blogspot.com": "Blogger", "wordpress.com": "WordPress",
+    "fastly.net": "Fastly", "pantheonsite.io": "Pantheon", "readme.io": "ReadMe",
+    "surge.sh": "Surge", "bitbucket.io": "Bitbucket", "ghost.io": "Ghost",
+    "statuspage.io": "Statuspage", "zendesk.com": "Zendesk", "freshdesk.com": "Freshdesk",
+    "myshopify.com": "Shopify", "webflow.io": "Webflow", "notion.site": "Notion",
+}
+
+
+def t_takeover(dominio: str) -> dict:
+    """Busca subdominios apuntando a servicios externos (posible subdomain
+    takeover). Solo enumera y señala; no reclama recursos de nadie."""
+    if not en_alcance(dominio):
+        return {"dominio": dominio, "error": "dominio fuera de alcance"}
+    subs = t_subdominios(dominio).get("subdominios", [])[:45]
+    sospechosos = []
+    for s in subs:
+        cnames = [c.rstrip(".") for c in _doh(s, "CNAME")]
+        for c in cnames:
+            for suf, servicio in _TAKEOVER.items():
+                if c.endswith(suf):
+                    sospechosos.append({"subdominio": s, "cname": c,
+                                        "servicio": servicio})
+        time.sleep(0.05)
+    return {"dominio": dominio, "subdominios_revisados": len(subs),
+            "candidatos": sospechosos,
+            "nota": "un CNAME a un servicio externo es solo una pista: hay que "
+                    "comprobar que el recurso esté libre antes de hablar de takeover"}
+
+
+def t_email_seguridad(dominio: str) -> dict:
+    """Revisa correo: MX, SPF, DMARC y selectores DKIM habituales."""
+    if not en_alcance(dominio):
+        return {"dominio": dominio, "error": "dominio fuera de alcance"}
+    mx = _doh(dominio, "MX")
+    txt = _doh(dominio, "TXT")
+    spf = [t for t in txt if "v=spf1" in t.lower()]
+    dmarc = [t for t in _doh("_dmarc." + dominio, "TXT") if "v=dmarc1" in t.lower()]
+    dkim = {}
+    for sel in ("default", "google", "selector1", "selector2", "k1", "mail", "s1", "dkim"):
+        v = _doh("%s._domainkey.%s" % (sel, dominio), "TXT")
+        if v:
+            dkim[sel] = v[0][:200]
+    avisos = []
+    if not spf:
+        avisos.append("sin SPF: cualquiera puede suplantar el dominio")
+    elif "+all" in spf[0]:
+        avisos.append("SPF con +all: permite enviar desde cualquier IP")
+    if not dmarc:
+        avisos.append("sin DMARC: no hay política antisuplantación")
+    elif "p=none" in dmarc[0]:
+        avisos.append("DMARC en p=none: solo monitoriza, no bloquea")
+    if not dkim:
+        avisos.append("sin DKIM en los selectores habituales")
+    return {"dominio": dominio, "mx": mx[:10], "spf": spf, "dmarc": dmarc,
+            "dkim": dkim, "avisos": avisos}
+
+
+def t_wayback(dominio: str, limite: int = 40) -> dict:
+    """URLs históricas del dominio en Wayback (rutas y parámetros olvidados)."""
+    if not en_alcance(dominio):
+        return {"dominio": dominio, "error": "dominio fuera de alcance"}
+    limite = max(5, min(200, int(limite or 40)))
+    url = ("https://web.archive.org/cdx/search/cdx?url=*.%s&output=json"
+           "&collapse=urlkey&fl=original,timestamp,statuscode&limit=%d"
+           % (urllib.parse.quote(dominio), limite))
+    try:
+        j = _api_json(url, plazo=45)
+    except Exception as e:
+        return {"dominio": dominio,
+                "error": "Internet Archive no responde: %s" % str(e)[:160],
+                "nota": "el CDX suele caerse; reinténtalo más tarde"}
+    filas = j[1:] if isinstance(j, list) and j and isinstance(j[0], list) else []
+    return {"dominio": dominio, "total": len(filas),
+            "urls": [{"url": f[0], "fecha": f[1], "codigo": f[2]} for f in filas[:limite]]}
+
+
+def t_xss(url: str, parametro: str) -> dict:
+    """Comprueba si un parámetro refleja HTML sin escapar (indicio de XSS).
+    Reflejar no es ejecutar: se informa como indicio, no como fallo cerrado."""
+    import secrets as _secrets
+    if not parametro:
+        return {"error": "indica el parámetro a probar"}
+    marca = "sntl" + _secrets.token_hex(3)
+    carga = '%s<script>alert(1)</script>' % marca
+    p = urllib.parse.urlparse(url)
+    q = dict(urllib.parse.parse_qsl(p.query))
+    q[parametro] = carga
+    nueva = p._replace(query=urllib.parse.urlencode(q)).geturl()
+    r = peticion(nueva)
+    if r["error"]:
+        return {"url": nueva, "error": r["error"]}
+    cuerpo = r["texto"]
+    if marca not in cuerpo:
+        return {"url": nueva, "codigo": r["codigo"], "refleja": False}
+    i = cuerpo.find(marca)
+    ctx = cuerpo[max(0, i - 120):i + 160]
+    escapado = "&lt;script&gt;" in cuerpo or "%3Cscript%3E" in cuerpo
+    dentro_script = "<script" in ctx.lower() and "</script" not in ctx.lower()
+    return {"url": nueva, "codigo": r["codigo"], "refleja": True,
+            "html_escapado": escapado,
+            "posible_xss": (not escapado),
+            "contexto": ctx[:300],
+            "en_bloque_script": dentro_script,
+            "nota": "si no está escapado, confirma en navegador antes de reportarlo"}
+
+
+_FIRMAS_SQL = [
+    "you have an error in your sql syntax", "warning: mysql",
+    "unclosed quotation mark", "quoted string not properly terminated",
+    "pg_query", "psqlexception", "postgresql error", "ora-01756", "ora-00933",
+    "sqlite3.operationalerror", "sqlstate[", "syntax error at or near",
+    "microsoft ole db provider for sql server", "odbc sql server driver",
+    "unknown column", "mysql_fetch", "sqlite error",
+]
+
+
+def t_sqli(url: str, parametro: str) -> dict:
+    """Prueba error-based muy contenida (4 peticiones) sobre un parámetro."""
+    if not parametro:
+        return {"error": "indica el parámetro a probar"}
+    p = urllib.parse.urlparse(url)
+    base_q = dict(urllib.parse.parse_qsl(p.query))
+    base_q[parametro] = "1"
+    control = peticion(p._replace(query=urllib.parse.urlencode(base_q)).geturl())
+    if control["error"]:
+        return {"url": url, "error": control["error"]}
+    pruebas = ["1'", '1"', "1)", "1'-- -"]
+    resultados = []
+    for carga in pruebas:
+        q = dict(base_q)
+        q[parametro] = carga
+        r = peticion(p._replace(query=urllib.parse.urlencode(q)).geturl())
+        bajo = r["texto"].lower()
+        golpes = [f for f in _FIRMAS_SQL if f in bajo]
+        resultados.append({"carga": carga, "codigo": r["codigo"],
+                           "firmas": golpes, "bytes": len(r["texto"]),
+                           "delta_bytes": len(r["texto"]) - len(control["texto"])})
+    con_error = [x for x in resultados if x["firmas"]]
+    return {"url": url, "parametro": parametro,
+            "posible_sqli_error": bool(con_error), "pruebas": resultados,
+            "nota": ("error SQL = indicio fuerte; confirma con sqli_tiempo o "
+                     "sqlmap_volcar" if con_error else
+                     "sin errores: puede ser ciego o estar filtrado")}
+
+
+class _SinRedireccion(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def t_redireccion(url: str, parametro: str) -> dict:
+    """Busca redirección abierta: si el parámetro controla el destino."""
+    if not parametro:
+        return {"error": "indica el parámetro a probar"}
+    marca = "sntl-marcador.example"
+    p = urllib.parse.urlparse(url)
+    q = dict(urllib.parse.parse_qsl(p.query))
+    q[parametro] = "https://" + marca + "/"
+    objetivo = p._replace(query=urllib.parse.urlencode(q)).geturl()
+    validar_url(objetivo)
+    abridor = urllib.request.build_opener(_SinRedireccion(),
+                                          urllib.request.HTTPSHandler(context=_CTX))
+    req = urllib.request.Request(objetivo, headers={"User-Agent": UA})
+    try:
+        with abridor.open(req, timeout=15) as r:
+            return {"url": objetivo, "codigo": r.status, "redirige": False}
+    except urllib.error.HTTPError as e:
+        loc = (e.headers or {}).get("Location", "")
+        return {"url": objetivo, "codigo": e.code,
+                "redirige": bool(loc), "location": loc,
+                "vulnerable": marca in (loc or ""),
+                "nota": "solo se mira la cabecera Location; no se visita el destino"}
+    except Exception as e:
+        return {"url": objetivo, "error": str(e)[:200]}
+
+
+def t_cve(producto: str, version: str = "") -> dict:
+    """Busca CVEs de un producto/versión en el NVD (y CIRCL como respaldo)."""
+    consulta = ("%s %s" % (producto, version)).strip()
+    if not consulta:
+        return {"error": "indica producto y versión"}
+    url = ("https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=%s"
+           "&resultsPerPage=8" % urllib.parse.quote(consulta))
+    error_nvd = ""
+    try:
+        j = _api_json(url, plazo=40)
+        salida = []
+        for v in j.get("vulnerabilities", []):
+            c = v.get("cve", {})
+            metrica = (c.get("metrics", {}).get("cvssMetricV31") or
+                       c.get("metrics", {}).get("cvssMetricV30") or [{}])[0]
+            datos = metrica.get("cvssData", {})
+            desc = next((d["value"] for d in c.get("descriptions", [])
+                         if d.get("lang") == "en"), "")
+            salida.append({"id": c.get("id"), "cvss": datos.get("baseScore"),
+                           "severidad": datos.get("baseSeverity"),
+                           "publicado": (c.get("published") or "")[:10],
+                           "descripcion": desc[:300]})
+        if salida:
+            return {"consulta": consulta, "fuente": "NVD", "cves": salida}
+        error_nvd = "el NVD no devolvió resultados para esa búsqueda"
+    except Exception as e:
+        error_nvd = str(e)[:160]
+    nombre = urllib.parse.quote((producto or "").split(" ")[0].lower())
+    try:
+        j = _api_json("https://cve.circl.lu/api/search/" + nombre, plazo=30)
+        datos = j.get("data", j) if isinstance(j, dict) else j
+        cves = []
+        for x in (datos if isinstance(datos, list) else [])[:8]:
+            cves.append({"id": x.get("id") or x.get("cve"),
+                         "cvss": x.get("cvss"),
+                         "descripcion": (x.get("summary") or "")[:300]})
+        return {"consulta": consulta, "fuente": "CIRCL", "cves": cves,
+                "nvd": error_nvd}
+    except Exception as e:
+        return {"consulta": consulta, "error": str(e)[:200], "nvd": error_nvd,
+                "nota": "el NVD limita a 5 consultas/30 s sin clave; si falla, "
+                        "prueba con el nombre exacto del producto"}
+
+
+def t_banners(host: str, puertos: str = "21,22,25,80,443,3306,5432,6379,8080") -> dict:
+    """Conecta a los puertos indicados y lee el banner del servicio."""
+    if not en_alcance(host):
+        return {"host": host, "error": "host fuera de alcance"}
+    lista = []
+    for trozo in str(puertos).replace(" ", ",").split(","):
+        if trozo.strip().isdigit():
+            lista.append(int(trozo))
+    resultados = []
+    for p in sorted(set(lista))[:40]:
+        try:
+            with socket.create_connection((host, p), timeout=3) as s:
+                s.settimeout(2.5)
+                if p in (80, 443, 8080, 8443, 8000):
+                    try:
+                        s.sendall(b"HEAD / HTTP/1.0\r\nHost: " + host.encode() +
+                                  b"\r\n\r\n")
+                    except Exception:
+                        pass
+                try:
+                    crudo = s.recv(300)
+                except Exception:
+                    crudo = b""
+            texto = crudo.decode("utf-8", "replace").strip()
+            resultados.append({"puerto": p, "banner": texto[:200] or "(sin banner)"})
+        except Exception:
+            continue
+    return {"host": host, "con_banner": resultados,
+            "nota": "banner = primera pista del servicio; confírmalo con el "
+                    "protocolo real antes de concluir la versión"}
+
+
+def t_calc(expresion: str) -> dict:
+    """Calculadora segura: matemáticas, hashes y codificaciones. Sin acceso a
+    archivos, red ni sistema (lista blanca de nodos y funciones)."""
+    import ast
+    import base64
+    import hashlib
+    import math
+    expr = (expresion or "").strip()
+    if not expr:
+        return {"error": "expresión vacía"}
+    if len(expr) > 800:
+        return {"error": "expresión demasiado larga (máx. 800)"}
+    entorno = {
+        "abs": abs, "min": min, "max": max, "sum": sum, "len": len, "int": int,
+        "float": float, "str": str, "round": round, "pow": pow, "divmod": divmod,
+        "hex": hex, "bin": bin, "ord": ord, "chr": chr, "sorted": sorted,
+        "sqrt": math.sqrt, "log": math.log, "log2": math.log2, "exp": math.exp,
+        "factorial": math.factorial, "comb": math.comb, "gcd": math.gcd,
+        "ceil": math.ceil, "floor": math.floor, "pi": math.pi, "e": math.e,
+        "sha256": lambda s: hashlib.sha256(str(s).encode()).hexdigest(),
+        "sha1": lambda s: hashlib.sha1(str(s).encode()).hexdigest(),
+        "md5": lambda s: hashlib.md5(str(s).encode()).hexdigest(),
+        "keccak256": lambda s: keccak256(str(s).encode()).hex(),
+        "hash160": lambda s: _hash160(str(s).encode()).hex(),
+        "b64e": lambda s: base64.b64encode(str(s).encode()).decode(),
+        "b64d": lambda s: base64.b64decode(str(s)).decode("utf-8", "replace"),
+        "hexbytes": lambda s: bytes.fromhex(str(s)),
+        "a_hex": lambda b: b.hex() if isinstance(b, (bytes, bytearray)) else str(b),
+    }
+    nodos = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Call, ast.Name,
+             ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+             ast.Pow, ast.USub, ast.UAdd, ast.Compare, ast.Eq, ast.NotEq, ast.Lt,
+             ast.Gt, ast.LtE, ast.GtE, ast.BoolOp, ast.And, ast.Or, ast.Not,
+             ast.IfExp, ast.Tuple, ast.List, ast.Dict, ast.ListComp,
+             ast.comprehension, ast.Store, ast.Subscript, ast.Slice)
+    try:
+        arbol = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        return {"error": "sintaxis: %s" % e}
+    for n in ast.walk(arbol):
+        if not isinstance(n, nodos):
+            return {"error": "no permitido en la expresión: " + type(n).__name__}
+        if isinstance(n, ast.Name) and n.id not in entorno:
+            return {"error": "nombre no permitido: " + n.id}
+        if isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and
+                                            n.func.id in entorno):
+            return {"error": "solo se pueden llamar funciones de la lista blanca"}
+    try:
+        r = eval(compile(arbol, "<calc>", "eval"), {"__builtins__": {}}, entorno)
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+    return {"expresion": expr[:300], "resultado": str(r)[:2000],
+            "tipo": type(r).__name__}
