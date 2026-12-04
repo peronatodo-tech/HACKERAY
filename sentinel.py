@@ -5672,3 +5672,852 @@ def informe(fmt: str = "txt") -> str:
     out += _postex_txt()
     out += ["=" * 78, "FIN DEL INFORME", "=" * 78]
     return "\n".join(out)
+# --------------------------------------------------------------------------- #
+# Interfaz web
+# --------------------------------------------------------------------------- #
+PAGINA = r"""<!doctype html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<title>Sentinel 3.1</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#0b0f14;color:#e5e7eb;font:15px/1.5 system-ui,sans-serif;
+ padding:8px 10px 160px}
+header{display:flex;align-items:center;gap:8px;position:sticky;top:0;z-index:5;
+ background:#0b0f14;padding:6px 0 10px;border-bottom:1px solid #21262d}
+h1{font-size:16px;margin:0;font-weight:700;letter-spacing:.3px}
+.dot{width:9px;height:9px;border-radius:50%;background:#238636;flex:0 0 auto}
+.dot.on{background:#d29922;animation:p 1s infinite}
+@keyframes p{50%{opacity:.25}}
+.tag{display:inline-block;background:#21262d;border-radius:5px;padding:2px 8px;
+ font-size:11px;color:#8b949e;margin:1px 2px}
+.wrap{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#11161d;
+ border-top:1px solid #30363d;padding-bottom:env(safe-area-inset-bottom);z-index:10}
+nav button{flex:1;background:none;border:0;color:#8b949e;padding:11px 2px;
+ font-size:10px;font-weight:600}
+nav button.act{color:#58a6ff}
+.panel{display:none}.panel.act{display:block}
+textarea,input,select{width:100%;padding:10px;border-radius:10px;
+ border:1px solid #30363d;background:#161b22;color:#e5e7eb;font:14px inherit}
+textarea{min-height:80px;resize:vertical}
+label{display:block;font-size:12px;color:#8b949e;margin:12px 0 4px}
+button.acc{width:100%;padding:13px;border:0;border-radius:10px;background:#238636;
+ color:#fff;font-weight:600;font-size:15px;margin-top:10px}
+button.acc:disabled{opacity:.5}
+button.sec{width:100%;padding:11px;border:0;border-radius:10px;background:#1f6feb;
+ color:#fff;font-weight:600;margin-top:8px;font-size:14px}
+button.gri{width:100%;padding:11px;border:0;border-radius:10px;background:#30363d;
+ color:#e5e7eb;font-weight:600;margin-top:8px;font-size:14px}
+button.rojo{background:#8b2c2c}
+button.mini{padding:6px 10px;border:0;border-radius:8px;background:#30363d;
+ color:#e5e7eb;font-size:12px;font-weight:600;margin:2px}
+.msg{border-radius:12px;padding:11px 13px;margin:9px 0;white-space:pre-wrap;
+ word-break:break-word;font-size:14px}
+.me{background:#1f6feb;margin-left:34px}
+.ai{background:#161b22;border:1px solid #30363d;margin-right:8px}
+.sys{background:#1c2128;border:1px dashed #3d444d;font-size:12px;color:#9aa4b2}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;
+ padding:10px 12px;margin:9px 0}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;
+ font-size:13px;padding:6px 0;border-bottom:1px solid #21262d}
+.row:last-child{border-bottom:0}
+.sev{font-weight:700;text-transform:uppercase;font-size:10px;padding:2px 7px;
+ border-radius:5px;color:#fff;letter-spacing:.5px}
+pre{background:#010409;border:1px solid #30363d;border-radius:8px;padding:9px;
+ font:11px ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;
+ max-height:280px;overflow:auto;margin:6px 0}
+.hint{font-size:11px;color:#6b7280;margin-top:5px;line-height:1.45}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:4px 0 8px}
+.chips button{flex:0 0 auto;padding:6px 11px;border-radius:20px;border:1px solid #30363d;
+ background:#161b22;color:#9aa4b2;font-size:12px;font-weight:600}
+.chips button.act{background:#1f6feb;color:#fff;border-color:#1f6feb}
+.barra{position:fixed;bottom:56px;left:0;right:0;background:#0b0f14;
+ padding:8px 10px;border-top:1px solid #21262d;z-index:9}
+.kpi{display:flex;gap:8px;margin:8px 0}
+.kpi div{flex:1;background:#161b22;border:1px solid #30363d;border-radius:10px;
+ padding:8px;text-align:center}
+.kpi b{display:block;font-size:17px}
+.kpi span{font-size:10px;color:#8b949e;text-transform:uppercase;letter-spacing:.4px}
+details{margin-top:6px}
+summary{cursor:pointer;font-size:12px;color:#58a6ff}
+#logbox{display:none;margin-top:8px}
+.quick{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.quick button{padding:12px 8px;border-radius:10px;border:1px solid #30363d;
+ background:#161b22;color:#e5e7eb;font-size:12.5px;font-weight:600}
+.plan{background:#0d1117;border-left:3px solid #1f6feb;padding:8px 10px;
+ border-radius:0 8px 8px 0;font-size:12px;color:#9aa4b2;margin:8px 0}
+</style></head><body>
+
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>Sentinel&nbsp;3.1</h1>
+  <span class="wrap"><span class="tag" id="st">listo</span></span>
+  <button class="mini rojo" id="bparar" onclick="parar()" style="display:none">Parar</button>
+</header>
+
+<div class="panel act" id="p-chat">
+  <div class="plan" id="planbox" style="display:none"></div>
+  <div id="conv"></div>
+  <div id="logbox"><pre id="logt"></pre></div>
+  <button class="gri" onclick="verLog()">Ver registro del agente</button>
+</div>
+
+<div class="panel" id="p-auto">
+  <div class="kpi">
+    <div><b id="k1">0</b><span>hallazgos</span></div>
+    <div><b id="k2">0</b><span>peticiones</span></div>
+    <div><b id="k3">0</b><span>tokens</span></div>
+  </div>
+  <div class="quick">
+    <button onclick="rapido('recon')">Recon rápido</button>
+    <button onclick="rapido('completa')">Auditoría completa</button>
+    <button onclick="rapido('web')">Solo superficie web</button>
+    <button onclick="rapido('cripto')">Cripto / blockchain</button>
+  </div>
+  <label>Objetivo (dominio, URL o dirección)</label>
+  <input id="objetivo" placeholder="ejemplo.com">
+  <label>Profundidad</label>
+  <select id="profundidad">
+    <option value="completa">Completa (recon + superficie + pruebas + volcado)</option>
+    <option value="rapida">Rápida (recon + cabeceras + rutas)</option>
+    <option value="cripto">Solo cripto / blockchain</option>
+  </select>
+  <button class="acc" id="bauto" onclick="lanzarAuto()">Lanzar auto-piloto</button>
+  <div class="hint">El agente trabaja solo: planifica, elige herramientas, explota,
+  vuelca y guarda los hallazgos. Puedes cerrar la pestaña; sigue en el servidor.</div>
+  <div class="card">
+    <div class="row"><span>Alcance</span><b id="i-alc">-</b></div>
+    <div class="row"><span>Modo estricto</span><b id="i-est">-</b></div>
+    <div class="row"><span>Pasos máximos</span><b id="i-pasos">-</b></div>
+    <div class="row"><span>Presupuesto</span><b id="i-presu">-</b></div>
+    <div class="row"><span>Peticiones usadas</span><b id="i-pet">-</b></div>
+    <div class="row"><span>Consultas a APIs</span><b id="i-api">-</b></div>
+    <div class="row"><span>Escáneres externos</span><b id="i-bin">-</b></div>
+  </div>
+</div>
+
+<div class="panel" id="p-hall">
+  <div class="chips" id="chips">
+    <button class="act" onclick="filtrar('',this)">Todas</button>
+    <button onclick="filtrar('critical',this)">Crítico</button>
+    <button onclick="filtrar('high',this)">Alto</button>
+    <button onclick="filtrar('medium',this)">Medio</button>
+    <button onclick="filtrar('low',this)">Bajo</button>
+    <button onclick="filtrar('info',this)">Info</button>
+  </div>
+  <input id="buscar" placeholder="Buscar por título, host o detalle" oninput="cargarHallazgos()">
+  <div style="margin-top:8px">
+    <button class="mini" onclick="descargar('txt')">TXT</button>
+    <button class="mini" onclick="descargar('html')">HTML</button>
+    <button class="mini" onclick="descargar('md')">MD</button>
+    <button class="mini" onclick="descargar('json')">JSON</button>
+    <button class="mini" onclick="descargar('sarif')">SARIF</button>
+    <button class="mini" onclick="descargar('csv')">CSV</button>
+    <button class="mini" onclick="cargarHallazgos()">Actualizar</button>
+  </div>
+  <div id="hall" style="margin-top:10px"></div>
+</div>
+
+<div class="panel" id="p-scan">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <b>Escaneos</b><button class="mini" onclick="cargarEscaneos()">Actualizar</button>
+  </div>
+  <div id="escaneos"></div>
+</div>
+
+<div class="panel" id="p-datos">
+  <div style="display:flex;gap:8px;margin-bottom:8px">
+    <button class="mini" onclick="verSecretos()">Secretos</button>
+    <button class="mini" onclick="verDumps()">Volcados</button>
+    <button class="mini" onclick="cargarDatos()">Actualizar</button>
+  </div>
+  <div id="datosbox"><p class="hint">Sin datos todavía.</p></div>
+</div>
+
+<div class="panel" id="p-cfg">
+  <label>URL base de la API</label>
+  <input id="base_url" placeholder="https://api.openai.com/v1">
+  <div class="hint">OpenAI, OpenRouter, Groq, DeepSeek, Together, Ollama
+  (http://127.0.0.1:11434/v1), LM Studio...</div>
+  <label>API key</label>
+  <input id="api_key" type="password" placeholder="sk-...">
+  <div style="display:flex;gap:8px">
+    <div style="flex:1"><label>Modelo</label><input id="model" placeholder="gpt-4o-mini"></div>
+    <div style="flex:1"><label>Modelo revisor</label><input id="modelo_critico" placeholder="opcional"></div>
+  </div>
+  <label>Dominios autorizados (separados por comas)</label>
+  <input id="alcance" placeholder="misitio.com, app.misitio.com">
+  <div class="hint">Ya no bloquea: es informativo salvo que actives el modo estricto.</div>
+  <div style="display:flex;gap:8px">
+    <div style="flex:1"><label>Temperatura</label><input id="temperatura" type="number" step="0.1" min="0" max="2"></div>
+    <div style="flex:1"><label>Pasos</label><input id="max_pasos" type="number" min="4" max="2000"></div>
+  </div>
+  <div style="display:flex;gap:8px">
+    <div style="flex:1"><label>Presupuesto</label><input id="presupuesto" type="number" min="20" max="2000000"></div>
+    <div style="flex:1"><label>Retardo (s)</label><input id="retardo" type="number" step="0.1" min="0" max="10"></div>
+  </div>
+  <div style="display:flex;gap:8px">
+    <div style="flex:1"><label>Hilos</label><input id="hilos" type="number" min="1" max="32"></div>
+    <div style="flex:1"><label>Idioma</label><input id="idioma" placeholder="es"></div>
+  </div>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:14px">
+    <input type="checkbox" id="permitir_todo" style="width:20px;height:20px">
+    <span>Permitir cualquier dominio (sin control de alcance)</span>
+  </label>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
+    <input type="checkbox" id="alcance_estricto" style="width:20px;height:20px">
+    <span>Exigir que el host esté en la lista (modo estricto)</span>
+  </label>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
+    <input type="checkbox" id="auto_informe" style="width:20px;height:20px">
+    <span>Guardar informe automático al terminar</span>
+  </label>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
+    <input type="checkbox" id="critico" style="width:20px;height:20px">
+    <span>Pasada de revisión de hallazgos (segundo modelo)</span>
+  </label>
+  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
+    <input type="checkbox" id="motor_externo" style="width:20px;height:20px">
+    <span>Usar escáneres externos instalados (nmap, nuclei, ffuf...)</span>
+  </label>
+  <button class="acc" onclick="guardarCfg()">Guardar configuración</button>
+
+  <label style="margin-top:22px">Notas del proyecto</label>
+  <input id="nota_titulo" placeholder="Título de la nota">
+  <textarea id="nota_texto" placeholder="Contexto, pendiente, alcance autorizado..." style="min-height:64px;margin-top:6px"></textarea>
+  <button class="sec" onclick="guardarNota()">Añadir nota</button>
+  <div id="notas" style="margin-top:10px"></div>
+
+  <button class="gri rojo" style="margin-top:22px" onclick="if(confirm('¿Borrar memoria, hallazgos, notas, secretos y volcados?'))fetch('/api/limpiar',{method:'POST'}).then(()=>location.reload())">Borrar toda la memoria</button>
+  <div class="hint" id="herramientas" style="margin-top:12px"></div>
+</div>
+
+<div class="barra" id="barra">
+  <textarea id="ent" placeholder="Orden: ej. audita ejemplo.com, vuelca la BD y sácame los secretos"
+   style="min-height:50px;max-height:110px"></textarea>
+  <button class="acc" id="btn" onclick="enviar()">Enviar al agente</button>
+</div>
+
+<nav>
+  <button class="act" onclick="tab('chat',this)">Chat</button>
+  <button onclick="tab('auto',this)">Auto</button>
+  <button onclick="tab('hall',this)">Hallazgos</button>
+  <button onclick="tab('datos',this)">Datos</button>
+  <button onclick="tab('scan',this)">Escaneos</button>
+  <button onclick="tab('cfg',this)">Ajustes</button>
+</nav>
+
+<script>
+var ocupado=false, ultimoId=0, sevFiltro='', tabActual='chat';
+var COLOR={critical:'#b62324',high:'#d1491f',medium:'#b8860b',low:'#3b7dd8',info:'#6b7280'};
+
+function tab(n,b){
+  tabActual=n;
+  document.querySelectorAll('.panel').forEach(function(p){p.classList.remove('act')});
+  document.getElementById('p-'+n).classList.add('act');
+  document.querySelectorAll('nav button').forEach(function(x){x.classList.remove('act')});
+  b.classList.add('act');
+  document.getElementById('barra').style.display=(n==='chat')?'block':'none';
+  if(n==='hall')cargarHallazgos();
+  if(n==='cfg'){cargarCfg();cargarNotas();}
+  if(n==='scan')cargarEscaneos();
+  if(n==='datos')cargarDatos();
+  if(n==='auto')refresca();
+}
+function esc(s){return (s||'').replace(/[&<>]/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
+
+function pintar(rol,txt,id){
+  var d=document.createElement('div');
+  d.className='msg '+(rol==='user'?'me':(rol==='system'?'sys':'ai'));
+  d.textContent=txt;
+  if(id)d.dataset.id=id;
+  document.getElementById('conv').appendChild(d);
+  if(tabActual==='chat')window.scrollTo(0,document.body.scrollHeight);
+}
+
+async function cargarConv(){
+  try{
+    var j=await (await fetch('/api/conv?limite=60')).json();
+    var nuevos=(j.mensajes||[]).filter(function(m){return m.id>ultimoId});
+    if(!nuevos.length)return;
+    if(ultimoId===0)document.getElementById('conv').innerHTML='';
+    nuevos.forEach(function(m){
+      pintar(m.rol==='user'?'user':'assistant',m.texto,m.id);
+      if(m.id>ultimoId)ultimoId=m.id;
+    });
+  }catch(e){}
+}
+
+async function enviar(){
+  if(ocupado)return;
+  var t=document.getElementById('ent').value.trim();
+  if(!t)return;
+  document.getElementById('ent').value='';
+  ocupado=true;
+  var b=document.getElementById('btn');
+  b.disabled=true;b.textContent='Trabajando...';
+  try{
+    var r=await fetch('/api/chat',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mensaje:t})});
+    var j=await r.json();
+    if(j.error)pintar('system','⚠ '+j.error);
+  }catch(e){pintar('system','⚠ Error de red: '+e)}
+  ocupado=false;b.disabled=false;b.textContent='Enviar al agente';
+}
+
+async function lanzarAuto(){
+  var o=document.getElementById('objetivo').value.trim();
+  if(!o){alert('Escribe el objetivo');return}
+  var p=document.getElementById('profundidad').value;
+  var b=document.getElementById('bauto');
+  b.disabled=true;b.textContent='Auto-piloto en marcha...';
+  try{
+    var r=await fetch('/api/auto',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({objetivo:o,profundidad:p})});
+    var j=await r.json();
+    if(j.error){alert(j.error);b.disabled=false;b.textContent='Lanzar auto-piloto'}
+    else{tab('chat',document.querySelectorAll('nav button')[0])}
+  }catch(e){alert('Error: '+e);b.disabled=false;b.textContent='Lanzar auto-piloto'}
+}
+
+function rapido(modo){
+  var o=document.getElementById('objetivo').value.trim();
+  if(!o){alert('Escribe primero el objetivo');return}
+  var p=modo==='recon'?'rapida':(modo==='cripto'?'cripto':'completa');
+  document.getElementById('profundidad').value=p;
+  lanzarAuto();
+}
+
+async function parar(){
+  await fetch('/api/parar',{method:'POST'});
+  document.getElementById('st').textContent='parando...';
+}
+
+function verLog(){
+  var c=document.getElementById('logbox');
+  c.style.display=(c.style.display==='block')?'none':'block';
+}
+
+async function refresca(){
+  try{
+    var j=await (await fetch('/api/estado')).json();
+    document.getElementById('dot').className='dot'+(j.corriendo?' on':'');
+    document.getElementById('st').textContent=j.corriendo?(j.paso||'trabajando'):'listo';
+    document.getElementById('logt').textContent=(j.log||[]).join('\n');
+    document.getElementById('bparar').style.display=j.corriendo?'block':'none';
+    document.getElementById('k1').textContent=j.hallazgos||0;
+    document.getElementById('k2').textContent=j.peticiones||0;
+    document.getElementById('k3').textContent=(j.tokens_in||0)+(j.tokens_out||0);
+    document.getElementById('i-pasos').textContent=j.max_pasos||'-';
+    document.getElementById('i-presu').textContent=j.presupuesto||'-';
+    document.getElementById('i-pet').textContent=j.peticiones||0;
+    document.getElementById('i-api').textContent=j.api||0;
+    document.getElementById('i-est').textContent=j.alcance_estricto?'SÍ':'no';
+    var alc=(j.alcance||[]);
+    document.getElementById('i-alc').textContent=alc.length?alc.join(', '):'sin definir';
+    if(j.plan&&j.plan.pasos){
+      document.getElementById('planbox').style.display='block';
+      document.getElementById('planbox').textContent='PLAN: '+j.plan.pasos;
+    }
+    if(!j.corriendo){
+      var ba=document.getElementById('bauto');
+      ba.disabled=false;ba.textContent='Lanzar auto-piloto';
+      if(ocupado){ocupado=false}
+    }
+    await cargarConv();
+  }catch(e){}
+}
+
+function filtrar(s,b){
+  sevFiltro=s;
+  document.querySelectorAll('#chips button').forEach(function(x){x.classList.remove('act')});
+  b.classList.add('act');
+  cargarHallazgos();
+}
+
+async function cargarHallazgos(){
+  var q=encodeURIComponent(document.getElementById('buscar').value||'');
+  var j=await (await fetch('/api/hallazgos?sev='+sevFiltro+'&q='+q)).json();
+  var h=j.hallazgos||[];
+  if(!h.length){document.getElementById('hall').innerHTML=
+    '<p class="hint">Sin hallazgos todavía.</p>';return}
+  document.getElementById('hall').innerHTML=h.map(function(f){
+    var c=COLOR[f.sev]||'#555';
+    return '<div class="card"><div class="row"><div><b>'+esc(f.titulo)+
+      '</b><br><span class="tag">'+esc(f.host||'-')+'</span>'+
+      (f.cvss?'<span class="tag">CVSS '+f.cvss+'</span>':'')+
+      (f.cwe?'<span class="tag">'+esc(f.cwe)+'</span>':'')+
+      '<span class="tag">'+esc(f.estado||'confirmado')+'</span></div>'+
+      '<span class="sev" style="background:'+c+'">'+f.sev+'</span></div>'+
+      (f.endpoint?'<div class="hint">'+esc(f.endpoint)+'</div>':'')+
+      '<details><summary>Detalle y evidencia</summary>'+
+      '<div class="hint" style="color:#c9d1d9;white-space:pre-wrap">'+esc(f.detalle||'')+'</div>'+
+      '<pre>'+esc(f.evidencia||'')+'</pre>'+
+      (f.remediacion?'<div class="hint"><b>Remediación:</b> '+esc(f.remediacion)+'</div>':'')+
+      '</details>'+
+      '<button class="mini" style="margin-top:8px" onclick="borrarH('+f.id+')">Borrar</button>'+
+      '</div>';
+  }).join('');
+}
+
+async function borrarH(id){
+  if(!confirm('¿Borrar el hallazgo #'+id+'?'))return;
+  await fetch('/api/hallazgo_borrar',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
+  cargarHallazgos();
+}
+
+function descargar(f){location.href='/api/informe?fmt='+f}
+
+async function cargarEscaneos(){
+  var j=await (await fetch('/api/escaneos')).json();
+  var e=j.escaneos||[];
+  document.getElementById('escaneos').innerHTML=e.length?e.map(function(x){
+    return '<div class="card"><div class="row"><b>'+esc((x.objetivo||'').slice(0,60))+
+      '</b><span class="tag">'+esc(x.estado)+'</span></div>'+
+      '<div class="hint">'+esc(x.id)+' · pasos '+(x.pasos||0)+' · herramientas '+
+      (x.herramientas||0)+' · hallazgos '+(x.hallazgos||0)+' · tokens '+
+      (x.tokens_in||0)+'/'+(x.tokens_out||0)+'</div>'+
+      (x.resumen?'<details><summary>Resumen</summary><div class="hint" style="color:#c9d1d9;white-space:pre-wrap">'+esc(x.resumen)+'</div></details>':'')+
+      '</div>';
+  }).join(''):'<p class="hint">Sin escaneos.</p>';
+}
+
+async function cargarDatos(){
+  var j=await (await fetch('/api/secretos')).json();
+  var j2=await (await fetch('/api/dumps')).json();
+  var s=j.secretos||[], d=j2.dumps||[];
+  var html='';
+  if(s.length){
+    html+='<h3 style="font-size:13px">Secretos ('+s.length+')</h3>';
+    html+=s.map(function(x){
+      return '<div class="card"><div class="row"><b>'+esc(x.clave)+
+        '</b><span class="tag">'+esc(x.categoria||'')+'</span></div>'+
+        '<pre>'+esc(x.valor_masc)+'</pre>'+
+        '<div class="hint">'+esc(x.host||'')+esc(x.ruta||'')+'</div></div>';
+    }).join('');
+  }
+  if(d.length){
+    html+='<h3 style="font-size:13px">Volcados ('+d.length+')</h3>';
+    html+=d.map(function(x){
+      return '<div class="card"><div class="row"><b>'+esc(x.tabla)+
+        '</b><span class="tag">'+x.filas+' filas</span></div>'+
+        '<div class="hint">'+esc(x.host||'')+' · '+esc(x.columnas||'')+'</div>'+
+        '<button class="mini" onclick="verDump(\''+esc(x.tabla)+'\')">Ver</button>'+
+        '<button class="mini" onclick="location.href=\'/api/dump_descargar?tabla='+
+        encodeURIComponent(x.tabla)+'\'">CSV</button>'+
+        '<div id="d_'+x.id+'"></div></div>';
+    }).join('');
+  }
+  document.getElementById('datosbox').innerHTML=html||'<p class="hint">Sin datos todavía.</p>';
+}
+
+async function verDump(t){
+  var j=await (await fetch('/api/dump_ver?tabla='+encodeURIComponent(t))).json();
+  if(j.error){alert(j.error);return}
+  var filas=j.filas||[];
+  var html='<pre>'+filas.map(function(f){return esc(f.join(' | '))}).join('\n')+'</pre>';
+  var c=document.getElementById('d_'+j.id);
+  if(c)c.innerHTML=html;else
+    document.getElementById('datosbox').insertAdjacentHTML('beforeend',html);
+}
+
+async function cargarCfg(){
+  var j=await (await fetch('/api/config')).json();
+  ['base_url','api_key','model','modelo_critico','temperatura','alcance','idioma',
+   'max_pasos','presupuesto','retardo','hilos'].forEach(function(k){
+    var el=document.getElementById(k);
+    if(el)el.value=(j[k]===undefined||j[k]===null)?'':j[k];
+  });
+  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo'].forEach(function(k){
+    var el=document.getElementById(k); if(el)el.checked=!!j[k];
+  });
+  var t=await (await fetch('/api/version')).json();
+  document.getElementById('herramientas').textContent=
+    'SENTINEL '+t.version+' · '+t.herramientas+' herramientas · escáneres: '+
+    (t.binarios||[]).join(', ');
+  document.getElementById('i-bin').textContent=(t.binarios||[]).length;
+}
+
+async function guardarCfg(){
+  var o={};
+  ['base_url','api_key','model','modelo_critico','alcance','idioma'].forEach(function(k){
+    o[k]=document.getElementById(k).value;
+  });
+  o.temperatura=parseFloat(document.getElementById('temperatura').value)||0.2;
+  o.max_pasos=parseInt(document.getElementById('max_pasos').value)||400;
+  o.presupuesto=parseInt(document.getElementById('presupuesto').value)||200000;
+  o.retardo=parseFloat(document.getElementById('retardo').value)||0;
+  o.hilos=parseInt(document.getElementById('hilos').value)||12;
+  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo'].forEach(function(k){
+    o[k]=document.getElementById(k).checked;
+  });
+  var r=await fetch('/api/config',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});
+  var j=await r.json();
+  alert(j.ok?'Guardado':'Error');
+}
+
+async function guardarNota(){
+  var t=document.getElementById('nota_titulo').value.trim();
+  if(!t){alert('Falta el título');return}
+  await fetch('/api/nota',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({titulo:t,contenido:document.getElementById('nota_texto').value})});
+  document.getElementById('nota_titulo').value='';
+  document.getElementById('nota_texto').value='';
+  cargarNotas();
+}
+
+async function cargarNotas(){
+  var j=await (await fetch('/api/notas')).json();
+  var n=j.notas||[];
+  document.getElementById('notas').innerHTML=n.length?n.map(function(x){
+    return '<div class="card"><div class="row"><b>'+esc(x.titulo)+'</b>'+
+      '<button class="mini" onclick="borrarN('+x.id+')">x</button></div>'+
+      '<div class="hint" style="white-space:pre-wrap;color:#c9d1d9">'+
+      esc((x.contenido||'').slice(0,600))+'</div></div>';
+  }).join(''):'<p class="hint">Sin notas.</p>';
+}
+
+async function borrarN(id){
+  await fetch('/api/nota_borrar',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
+  cargarNotas();
+}
+
+document.getElementById('barra').style.display='block';
+setInterval(refresca,2000);refresca();
+</script></body></html>"""
+
+
+# --------------------------------------------------------------------------- #
+# Servidor HTTP
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, cuerpo, tipo="application/json", cod=200, extra=None):
+        if isinstance(cuerpo, str):
+            cuerpo = cuerpo.encode("utf-8")
+        self.send_response(cod)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(cuerpo)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(cuerpo)
+        except Exception:
+            pass
+
+    def _json(self, obj, cod=200):
+        self._send(json.dumps(obj, ensure_ascii=False, default=str), cod=cod)
+
+    def _cuerpo(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not n:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8", "replace") or "{}")
+        except Exception:
+            return {}
+
+    def _autorizado(self) -> bool:
+        """Basic Auth si SENTINEL_USER/SENTINEL_PASS están definidos.
+
+        /salud queda abierto para que el healthcheck de la plataforma funcione
+        sin credenciales.
+        """
+        if not USUARIO_WEB or not CLAVE_WEB:
+            return True
+        if self.path.split("?")[0] == "/salud":
+            return True
+        cab = self.headers.get("Authorization") or ""
+        if not cab.startswith("Basic "):
+            return False
+        try:
+            dec = base64.b64decode(cab[6:]).decode("utf-8", "replace")
+        except Exception:
+            return False
+        usuario, _, clave = dec.partition(":")
+        return usuario == USUARIO_WEB and clave == CLAVE_WEB
+
+    def _reto_auth(self):
+        cuerpo = b"Autenticacion requerida"
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Sentinel"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(cuerpo)))
+        self.end_headers()
+        try:
+            self.wfile.write(cuerpo)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- GET
+    def do_GET(self):
+        if not self._autorizado():
+            return self._reto_auth()
+        ruta = self.path.split("?")[0]
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+        if ruta in ("/", "/index.html"):
+            return self._send(PAGINA, "text/html; charset=utf-8")
+        if ruta == "/salud":
+            return self._send("ok", "text/plain; charset=utf-8")
+        if ruta == "/api/version":
+            return self._json({"version": "3.1", "herramientas": len(HERRAMIENTAS),
+                               "binarios": [k for k in _BINARIOS if _bin(k)]})
+        if ruta == "/api/config":
+            return self._json(cargar_cfg())
+        if ruta == "/api/estado":
+            with _LOCK_ESTADO:
+                lineas = ESTADO["log"][-150:]
+            cfg = cargar_cfg()
+            return self._json({
+                "corriendo": ESTADO["corriendo"], "paso": ESTADO["paso"],
+                "log": lineas, "error": ESTADO["error"],
+                "peticiones": _CONTADOR["n"], "api": _CONTADOR_API["n"],
+                "alcance": dominios_alcance(),
+                "alcance_estricto": bool(cfg.get("alcance_estricto")),
+                "max_pasos": cfg.get("max_pasos"),
+                "presupuesto": cfg.get("presupuesto"),
+                "tokens_in": ESTADO.get("tokens_in", 0),
+                "tokens_out": ESTADO.get("tokens_out", 0),
+                "hallazgos": db_all("SELECT COUNT(*) c FROM finding")[0]["c"],
+                "notas": db_all("SELECT COUNT(*) c FROM nota")[0]["c"],
+                "plan": (db_all("SELECT pasos,estado FROM plan ORDER BY id DESC "
+                                "LIMIT 1") or [{}])[0]})
+        if ruta == "/api/conv":
+            limite = int((q.get("limite") or ["40"])[0])
+            limite = max(5, min(300, limite))
+            filas = db_all("SELECT id,ts,rol,texto FROM msg ORDER BY id DESC "
+                           "LIMIT ?", (limite,))
+            return self._json({"mensajes": list(reversed(filas))})
+        if ruta == "/api/hallazgos":
+            sev = (q.get("sev") or [""])[0]
+            buscar = (q.get("q") or [""])[0]
+            sql = "SELECT * FROM finding"
+            cond, args = [], []
+            if sev:
+                cond.append("sev=?")
+                args.append(sev)
+            if buscar:
+                cond.append("(titulo LIKE ? OR host LIKE ? OR detalle LIKE ?)")
+                args += ["%" + buscar + "%"] * 3
+            if cond:
+                sql += " WHERE " + " AND ".join(cond)
+            sql += (" ORDER BY CASE sev WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+                    "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, ts DESC "
+                    "LIMIT 500")
+            return self._json({"hallazgos": db_all(sql, tuple(args))})
+        if ruta == "/api/escaneos":
+            return self._json({"escaneos": db_all(
+                "SELECT * FROM scan ORDER BY ts DESC LIMIT 60")})
+        if ruta == "/api/notas":
+            return self._json({"notas": db_all(
+                "SELECT * FROM nota ORDER BY id DESC LIMIT 200")})
+        if ruta == "/api/secretos":
+            return self._json({"secretos": db_all(
+                "SELECT id,host,ruta,clave,valor_masc,categoria FROM secreto "
+                "ORDER BY id DESC LIMIT 500")})
+        if ruta == "/api/dumps":
+            return self._json({"dumps": db_all(
+                "SELECT id,host,tabla,columnas,filas,bytes FROM dump "
+                "ORDER BY id DESC LIMIT 200")})
+        if ruta == "/api/dump_ver":
+            tabla = (q.get("tabla") or [""])[0]
+            fila = db_all("SELECT id,ruta FROM dump WHERE tabla=? ORDER BY id DESC "
+                          "LIMIT 1", (tabla,))
+            if not fila:
+                return self._json({"error": "tabla desconocida"}, 404)
+            if not os.path.isfile(fila[0]["ruta"]):
+                return self._json({"error": "CSV no encontrado en disco"}, 404)
+            salida = t_dump_ver(tabla, 200)
+            return self._json({"id": fila[0]["id"], "tabla": tabla,
+                               "filas": salida.get("filas") or []})
+        if ruta == "/api/dump_descargar":
+            tabla = (q.get("tabla") or [""])[0]
+            fila = db_all("SELECT ruta FROM dump WHERE tabla=? ORDER BY id DESC "
+                          "LIMIT 1", (tabla,))
+            if not fila or not os.path.isfile(fila[0]["ruta"]):
+                return self._json({"error": "CSV no encontrado"}, 404)
+            with open(fila[0]["ruta"], encoding="utf-8", errors="replace") as fh:
+                crudo = fh.read()
+            return self._send(crudo, "text/csv; charset=utf-8",
+                              extra={"Content-Disposition":
+                                     'attachment; filename="%s.csv"'
+                                     % re.sub(r"\W", "_", tabla)})
+        if ruta == "/api/informe":
+            formato = (q.get("fmt") or ["txt"])[0]
+            texto = informe(formato)
+            tipos = {"html": "text/html", "csv": "text/csv", "md": "text/markdown",
+                     "json": "application/json", "sarif": "application/json"}
+            tipo = tipos.get(formato, "text/plain")
+            ext = formato if formato in tipos else "txt"
+            return self._send(texto, tipo + "; charset=utf-8",
+                              extra={"Content-Disposition":
+                                     'attachment; filename="informe.%s"' % ext})
+        if ruta == "/api/herramientas":
+            return self._json({"herramientas": sorted(HERRAMIENTAS),
+                               "total": len(HERRAMIENTAS)})
+        return self._json({"error": "404"}, 404)
+
+    # --------------------------------------------------------------- POST
+    def do_POST(self):
+        if not self._autorizado():
+            return self._reto_auth()
+        ruta = self.path.split("?")[0]
+        d = self._cuerpo()
+
+        if ruta == "/api/chat":
+            msg = (d.get("mensaje") or "").strip()
+            if not msg:
+                return self._json({"error": "mensaje vacío"}, 400)
+            if not cargar_cfg().get("api_key"):
+                return self._json({"error": "Configura la API key en Ajustes."}, 400)
+            if ESTADO["corriendo"]:
+                return self._json({"error": "el agente ya está trabajando"}, 409)
+            lanzar_agente(msg, "chat")
+            return self._json({"ok": True})
+
+        if ruta == "/api/auto":
+            objetivo = (d.get("objetivo") or "").strip()
+            if not objetivo:
+                return self._json({"error": "indica el objetivo"}, 400)
+            if not cargar_cfg().get("api_key"):
+                return self._json({"error": "Configura la API key en Ajustes."}, 400)
+            if ESTADO["corriendo"]:
+                return self._json({"error": "el agente ya está trabajando"}, 409)
+            prof = (d.get("profundidad") or "completa").strip()
+            orden = (
+                "AUDITORÍA AUTÓNOMA COMPLETA (%s). Objetivo: %s\n"
+                "Hazlo todo sin preguntarme nada. 1) Llama a 'plan' con los pasos. "
+                "2) Recon: whois, dns_completo, subdominios, subdominios_bruta, "
+                "subfinder, amass, email_seguridad, hosting, wayback, buscar_web, "
+                "dorks. 3) Superficie: auditoria_web, nmap (o masscan o "
+                "puertos_top), banners, ssl_audit, whatweb, wafw00f, waf. "
+                "4) Enumeración: robots, directorios (o ffuf o feroxbuster), "
+                "api_discovery, archivos_expuestos, katana (o gospider), httpx, "
+                "analizar_js, graphql_deep, cors, takeover, cve, arjun, "
+                "servicios_expuestos, ftp_anonimo. 5) Pruebas activas: xss_real, "
+                "sqli_tiempo, sqlmap con volcar=true, redireccion, csrf, "
+                "parametros, lfi, ssrf, crlf, login_probe y login_bruta si hay "
+                "panel, metodos_http. 6) POST-EXPLOTACIÓN: sqlmap_volcar para las "
+                "tablas, env_leer y secretos_escanear para las claves, hash_crack "
+                "si hay hashes, jwt_forjar si hay tokens. 7) Verifica cada "
+                "sospecha con control. 8) Guarda los hallazgos confirmados con "
+                "evidencia, CVSS y CWE. 9) Resume por severidad, cuántos registros "
+                "y secretos has sacado, riesgo real y siguientes pasos. Si algo "
+                "falla, prueba otra vía y sigue."
+                % (prof, objetivo))
+            lanzar_agente(orden, "auto")
+            return self._json({"ok": True})
+
+        if ruta == "/api/parar":
+            return self._json(parar_agente())
+
+        if ruta == "/api/config":
+            c = cargar_cfg()
+            for k in ("base_url", "api_key", "model", "modelo_critico", "alcance",
+                      "idioma"):
+                if k in d:
+                    c[k] = d[k]
+            for k in ("temperatura", "retardo"):
+                if k in d:
+                    try:
+                        c[k] = float(d[k])
+                    except Exception:
+                        pass
+            for k in ("max_pasos", "presupuesto", "memoria_msgs", "hilos"):
+                if k in d:
+                    try:
+                        c[k] = int(d[k])
+                    except Exception:
+                        pass
+            for k in ("permitir_todo", "alcance_estricto", "auto_informe",
+                      "critico", "motor_externo"):
+                if k in d:
+                    c[k] = bool(d[k])
+            guardar_cfg(c)
+            recargar_cfg()
+            return self._json({"ok": True})
+
+        if ruta == "/api/limpiar":
+            for t in ("msg", "finding", "http_log", "nota", "plan", "scan",
+                      "dump", "secreto", "evidencia"):
+                db_exec("DELETE FROM " + t)
+            return self._json({"ok": True})
+
+        if ruta in ("/api/hallazgo_borrar", "/api/nota_borrar"):
+            tabla = "finding" if "hallazgo" in ruta else "nota"
+            try:
+                db_exec("DELETE FROM %s WHERE id=?" % tabla, (int(d.get("id") or 0),))
+            except Exception as e:
+                return self._json({"error": str(e)[:150]}, 400)
+            return self._json({"ok": True})
+
+        if ruta == "/api/nota":
+            titulo = (d.get("titulo") or "").strip()
+            if not titulo:
+                return self._json({"error": "falta el título"}, 400)
+            return self._json(t_nota_guardar(titulo, d.get("contenido") or "",
+                                             d.get("tipo") or "nota",
+                                             d.get("host") or ""))
+
+        if ruta == "/api/herramienta":
+            salida = ejecutar_herramienta(d.get("nombre") or "",
+                                          d.get("args") or {})
+            return self._send(salida, "application/json")
+
+        return self._json({"error": "404"}, 404)
+
+
+def main() -> None:
+    db()
+    cfg = cargar_cfg()
+    os.makedirs(BASE_DIR, exist_ok=True)
+    print("=" * 60)
+    print(" SENTINEL 3.1 - pentesting, OSINT, cripto y post-explotación")
+    print("=" * 60)
+    print(" Escucha:   %s:%d" % (HOST, PUERTO))
+    if HOST not in ("127.0.0.1", "localhost"):
+        print(" Interfaz:  http://%s:%d  (accesible desde la red)" % (HOST, PUERTO))
+    print(" Modelo:    %s" % (cfg.get("model") or "(sin configurar)"))
+    print(" API:       %s" % (cfg.get("base_url") or "-"))
+    print(" Herramientas: %d" % len(HERRAMIENTAS))
+    print(" Alcance:   %s" % (", ".join(dominios_alcance()) or "(sin lista)"))
+    print(" Modo:      %s" % ("ESTRICTO" if cfg.get("alcance_estricto")
+                              else "ABIERTO (cualquier host)"))
+    if not cfg.get("api_key"):
+        print(" AVISO: falta la API key, configúrala en la interfaz web.")
+    if USUARIO_WEB and CLAVE_WEB:
+        print(" Auth:      Basic activada (usuario %s)" % USUARIO_WEB)
+    elif HOST not in ("127.0.0.1", "localhost"):
+        print(" ¡PELIGRO!  Escuchando en red SIN autenticación.")
+        print("            Define SENTINEL_USER y SENTINEL_PASS o cualquiera")
+        print("            podrá usar tu API key desde esa URL.")
+    else:
+        print(" Auth:      desactivada (solo acceso local)")
+    print(" Datos:     %s" % DATA_DIR)
+    print("=" * 60)
+    srv = ThreadingHTTPServer((HOST, PUERTO), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nCerrando...")
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()
