@@ -1,0 +1,8 @@
+sentinel.db
+sentinel.db-shm
+sentinel.db-wal
+config.json
+__pycache__/
+*.pyc
+_datos/
+dumps/
