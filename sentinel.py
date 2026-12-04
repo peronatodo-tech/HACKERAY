@@ -6517,7 +6517,54 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nCerrando...")
         srv.shutdown()
+# ================== MODO TURBO: topes de tiempo ==================
+import os as _os, time as _tm, subprocess as _sp
 
+_TIMEOUT_TOOL  = int(_os.environ.get("SENTINEL_TIMEOUT_TOOL", "90"))
+_TIMEOUT_LENTO = int(_os.environ.get("SENTINEL_TIMEOUT_LENTO", "600"))
+_TIEMPO_MAX    = int(_os.environ.get("SENTINEL_TIEMPO_MAX", "900"))
+_LENTOS = ("masscan", "nmap", "sqlmap", "feroxbuster", "nuclei", "nikto",
+           "wpscan", "amass", "commix", "dalfox")
+_inicio_run = _tm.time()
+
+def _tope(cmd):
+    try:
+        base = _os.path.basename(
+            str(cmd[0] if isinstance(cmd, (list, tuple)) else cmd).split()[0])
+    except Exception:
+        base = ""
+    return _TIMEOUT_LENTO if base in _LENTOS else _TIMEOUT_TOOL
+
+def _tope_efectivo(cmd):
+    restante = _TIEMPO_MAX - (_tm.time() - _inicio_run)
+    if restante <= 0:
+        return 5
+    return min(_tope(cmd), max(5, int(restante)))
+
+_run_orig = _sp.run
+def _run_turbo(cmd, *a, **kw):
+    if kw.get("timeout") is None:
+        kw["timeout"] = _tope_efectivo(cmd)
+    return _run_orig(cmd, *a, **kw)
+_sp.run = _run_turbo
+
+import requests as _rq
+_T_CONEX = int(_os.environ.get("SENTINEL_TIMEOUT_CONEXION", "8"))
+_T_LECT  = int(_os.environ.get("SENTINEL_TIMEOUT_LECTURA", "25"))
+
+def _to_req():
+    restante = _TIEMPO_MAX - (_tm.time() - _inicio_run)
+    if restante <= 0:
+        return (3, 3)
+    return (_T_CONEX, min(_T_LECT, max(3, int(restante))))
+
+_req_orig = _rq.Session.request
+def _req_turbo(self, method, url, **kw):
+    if kw.get("timeout") is None:
+        kw["timeout"] = _to_req()
+    return _req_orig(self, method, url, **kw)
+_rq.Session.request = _req_turbo
+# ================== fin modo turbo ==================
 
 if __name__ == "__main__":
     main()
