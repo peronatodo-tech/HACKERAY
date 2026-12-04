@@ -2170,3 +2170,1164 @@ def t_calc(expresion: str) -> dict:
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
     return {"expresion": expr[:300], "resultado": str(r)[:2000],
             "tipo": type(r).__name__}
+# ---------------------------------- Notas ---------------------------------- #
+def t_nota_guardar(titulo: str, contenido: str, tipo: str = "nota",
+                   host: str = "") -> dict:
+    """Guarda una nota permanente del proyecto (idea, pendiente, contexto de
+    un cliente) que sobrevive a las conversaciones."""
+    if not titulo:
+        return {"error": "falta el título"}
+    db_exec("""INSERT INTO nota(ts,titulo,contenido,tipo,host)
+               VALUES(?,?,?,?,?)""",
+            (time.time(), titulo[:200], (contenido or "")[:8000],
+             (tipo or "nota")[:30], host[:200]))
+    return {"guardada": True, "titulo": titulo}
+
+
+def t_nota_buscar(consulta: str) -> dict:
+    """Busca en las notas guardadas."""
+    like = "%" + (consulta or "").replace("%", "") + "%"
+    return {"notas": db_all("""SELECT id,titulo,contenido,tipo,host FROM nota
+                               WHERE titulo LIKE ? OR contenido LIKE ?
+                               ORDER BY id DESC LIMIT 20""", (like, like))}
+
+
+def t_nota_listar() -> dict:
+    """Lista las notas más recientes."""
+    return {"notas": db_all("""SELECT id,titulo,tipo,host,ts FROM nota
+                               ORDER BY id DESC LIMIT 50""")}
+
+
+# --------------------------------------------------------------------------- #
+# MÓDULO 3 - escáneres reales, paralelismo, recon profundo y cripto avanzada
+# --------------------------------------------------------------------------- #
+
+_BINARIOS = {
+    "nmap": ["nmap", "--version"],
+    "nuclei": ["nuclei", "-version"],
+    "ffuf": ["ffuf", "-V"],
+    "httpx": ["httpx", "-version"],
+    "subfinder": ["subfinder", "-version"],
+    "katana": ["katana", "-version"],
+    "whatweb": ["whatweb", "--version"],
+    "nikto": ["nikto", "-Version"],
+    "sqlmap": ["sqlmap", "--version"],
+    "wpscan": ["wpscan", "--version"],
+    "naabu": ["naabu", "-version"],
+    "gobuster": ["gobuster", "version"],
+    "dirsearch": ["dirsearch", "--version"],
+    "dalfox": ["dalfox", "version"],
+    "arjun": ["arjun", "--version"],
+    "commix": ["commix", "--version"],
+    "feroxbuster": ["feroxbuster", "--version"],
+    "gospider": ["gospider", "-version"],
+    "masscan": ["masscan", "--version"],
+    "dnsx": ["dnsx", "-version"],
+    "amass": ["amass", "version"],
+    "wafw00f": ["wafw00f", "--version"],
+    "hydra": ["hydra", "-h"],
+    "john": ["john", "--list=build-info"],
+    "hashcat": ["hashcat", "--version"],
+}
+_DISPONIBLES = {}
+
+
+def _bin(nombre: str):
+    import shutil
+    if nombre in _DISPONIBLES:
+        return _DISPONIBLES[nombre]
+    ruta = shutil.which(nombre)
+    _DISPONIBLES[nombre] = ruta
+    return ruta
+
+
+def _ejec(cmd: list, plazo: int = 180, maximo: int = 2_000_000) -> dict:
+    """Ejecuta un binario SIN shell, con plazo y tope de salida."""
+    import subprocess
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=plazo,
+                           errors="replace")
+    except FileNotFoundError:
+        return {"error": "binario no instalado: " + cmd[0]}
+    except subprocess.TimeoutExpired:
+        return {"error": "tiempo agotado (%ds): %s" % (plazo, cmd[0])}
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+    out = (p.stdout or "")[:maximo]
+    err = (p.stderr or "")[:4000]
+    return {"codigo": p.returncode, "salida": out, "error_stderr": err}
+
+
+def _host_de(url_o_host: str) -> str:
+    t = (url_o_host or "").strip()
+    if "://" not in t:
+        t = "https://" + t
+    return (urllib.parse.urlparse(t).hostname or "").lower()
+
+
+def _exigir_alcance(objetivo: str) -> str:
+    h = _host_de(objetivo)
+    if not h:
+        raise ErrorHerramienta("objetivo no válido: " + str(objetivo)[:120])
+    if not en_alcance(h):
+        raise ErrorHerramienta("fuera de alcance estricto: " + h)
+    return h
+
+
+def _url_normal(url: str) -> str:
+    u = (url or "").strip()
+    if "://" not in u:
+        u = "https://" + u
+    return u.rstrip("/")
+
+
+# ------------------------------ Inventario --------------------------------- #
+def t_binarios() -> dict:
+    """Lista los escáneres externos instalados y su versión. Es el primer paso
+    para saber qué medios reales tienes disponibles en esta máquina."""
+    salida = {}
+    for nombre, cmd in _BINARIOS.items():
+        ruta = _bin(nombre)
+        if not ruta:
+            salida[nombre] = {"instalado": False}
+            continue
+        r = _ejec(cmd, plazo=15, maximo=300)
+        primera = (r.get("salida") or r.get("error_stderr") or "").strip().splitlines()
+        salida[nombre] = {"instalado": True, "ruta": ruta,
+                          "version": (primera[0][:80] if primera else "?")}
+    inst = [k for k, v in salida.items() if v["instalado"]]
+    return {"instalados": inst, "total": len(inst), "detalle": salida,
+            "nota": "los no instalados se suplen con las herramientas en Python puro"}
+
+
+# --------------------------- Escáneres externos ---------------------------- #
+def t_nmap(host: str, perfil: str = "top100", scripts: bool = False) -> dict:
+    """Escaneo de puertos y servicios con nmap (-sV). Perfiles: rapido, top100,
+    top200, comun (1-1024), completo (1-10000), total (1-65535)."""
+    _exigir_alcance(host)
+    if not _bin("nmap"):
+        return {"error": "nmap no instalado",
+                "alternativa": "usa puertos_top (Python puro)"}
+    perfiles = {"rapido": ["--top-ports", "100"], "top100": ["--top-ports", "100"],
+                "top200": ["--top-ports", "200"], "comun": ["-p", "1-1024"],
+                "completo": ["-p", "1-10000"], "total": ["-p", "-"]}
+    args = ["nmap", "-Pn", "-n", "-sV", "-T4", "--max-retries", "2",
+            "--host-timeout", "600s", "-oX", "-"]
+    args += perfiles.get(perfil, perfiles["top100"])
+    if scripts:
+        args += ["--script", "http-title,http-headers,ssl-cert,http-enum,"
+                 "http-methods,ftp-anon,ssh-auth-methods"]
+    args.append(host)
+    r = _ejec(args, plazo=1800, maximo=2000000)
+    if "salida" not in r:
+        return {"host": host, "error": r.get("error")}
+    puertos = []
+    for m in re.finditer(r'<port protocol="(\w+)" portid="(\d+)">(.*?)</port>',
+                         r["salida"], re.S):
+        bloque = m.group(3)
+        estado = re.search(r'<state state="([^"]+)"', bloque)
+        serv = re.search(r'<service name="([^"]*)"(?:[^>]*product="([^"]*)")?'
+                         r'(?:[^>]*version="([^"]*)")?', bloque)
+        puertos.append({"puerto": int(m.group(2)), "proto": m.group(1),
+                        "estado": estado.group(1) if estado else "?",
+                        "servicio": serv.group(1) if serv else "",
+                        "producto": (serv.group(2) if serv and serv.group(2) else ""),
+                        "version": (serv.group(3) if serv and serv.group(3) else "")})
+    abiertos = [p for p in puertos if p["estado"] == "open"]
+    nota = "sV puede dar falsos positivos tras un proxy; confirma el banner"
+    if not abiertos:
+        nota += (" — 0 puertos en un host vivo suele significar salida a Internet "
+                 "filtrada (sandbox/nube): repite desde una VPS o tu red")
+    return {"host": host, "perfil": perfil, "abiertos": abiertos,
+            "total_abiertos": len(abiertos), "nota": nota}
+
+
+def t_nuclei(url: str, severidad: str = "info,low,medium,high,critical",
+             etiquetas: str = "", oob: bool = False) -> dict:
+    """Escáner de vulnerabilidades con plantillas nuclei. Sin exclusiones: incluye
+    DoS, fuzzing, fuerza bruta e intrusivo. oob=true activa interactsh."""
+    _exigir_alcance(url)
+    if not _bin("nuclei"):
+        return {"error": "nuclei no instalado"}
+    u = _url_normal(url)
+    args = ["nuclei", "-u", u, "-jsonl", "-silent", "-nc",
+            "-severity", severidad or "info,low,medium,high,critical",
+            "-rl", "150", "-c", "25", "-timeout", "10", "-retries", "2"]
+    if not oob:
+        args.append("-no-interactsh")
+    if etiquetas:
+        args += ["-tags", etiquetas]
+    r = _ejec(args, plazo=1800, maximo=2000000)
+    if "salida" not in r:
+        return {"url": u, "error": r.get("error")}
+    hallazgos = []
+    for linea in r["salida"].splitlines():
+        linea = linea.strip()
+        if not linea.startswith("{"):
+            continue
+        try:
+            j = json.loads(linea)
+        except Exception:
+            continue
+        info = j.get("info") or {}
+        hallazgos.append({"plantilla": j.get("template-id"),
+                          "nombre": info.get("name"),
+                          "severidad": info.get("severity"),
+                          "url": j.get("matched-at") or j.get("host"),
+                          "descripcion": (info.get("description") or "")[:300],
+                          "referencias": (info.get("reference") or [])[:3]})
+    return {"url": u, "hallazgos": hallazgos[:200], "total": len(hallazgos),
+            "codigo": r.get("codigo")}
+
+
+def t_ffuf(url_base: str, palabra: str = "", extensiones: str = "") -> dict:
+    """Descubrimiento de contenido con ffuf y la wordlist de SecLists."""
+    _exigir_alcance(url_base)
+    if not _bin("ffuf"):
+        return {"error": "ffuf no instalado",
+                "alternativa": "usa directorios (Python puro)"}
+    listas = ["/usr/share/seclists/Discovery/Web-Content/raft-medium-words.txt",
+              "/usr/share/seclists/Discovery/Web-Content/raft-small-words.txt",
+              "/usr/share/seclists/Discovery/Web-Content/common.txt",
+              "/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-small.txt"]
+    lista = next((x for x in listas if os.path.isfile(x)), "")
+    if not lista:
+        return {"error": "no encuentro wordlist de SecLists"}
+    base = _url_normal(url_base)
+    args = ["ffuf", "-u", base + "/" + (palabra or "FUZZ"), "-w", lista,
+            "-mc", "200,204,301,302,307,401,403,405,500", "-t", "100",
+            "-rate", "0", "-timeout", "10", "-s", "-of", "json", "-o", "-"]
+    if extensiones:
+        args += ["-e", extensiones]
+    r = _ejec(args, plazo=900, maximo=2000000)
+    if "salida" not in r:
+        return {"base": base, "error": r.get("error")}
+    try:
+        j = json.loads(r["salida"] or "{}")
+    except Exception:
+        return {"base": base, "error": "salida no JSON",
+                "crudo": (r.get("salida") or "")[:400]}
+    res = []
+    for x in (j.get("results") or [])[:300]:
+        res.append({"ruta": x.get("input", {}).get("FUZZ"),
+                    "url": x.get("url"), "codigo": x.get("status"),
+                    "bytes": x.get("length"), "palabras": x.get("words")})
+    return {"base": base, "wordlist": lista, "resultados": res,
+            "total": len(j.get("results") or [])}
+
+
+def t_httpx(dominio: str) -> dict:
+    """Sondea el dominio y sus subdominios con httpx: estado, título y tech."""
+    _exigir_alcance(dominio)
+    if not _bin("httpx"):
+        return {"error": "httpx no instalado"}
+    subs = t_subdominios(dominio).get("subdominios", [])[:500]
+    host = _host_de(dominio)
+    objetivos = sorted(set([host] + subs))
+    ruta = os.path.join(DATA_DIR, "httpx_objetivos.txt")
+    try:
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write("\n".join(objetivos))
+    except Exception as e:
+        return {"error": "no pude escribir la lista: %s" % e}
+    args = ["httpx", "-l", ruta, "-silent", "-nc", "-status-code", "-title",
+            "-tech-detect", "-td", "-timeout", "10", "-retries", "1",
+            "-rate-limit", "150"]
+    r = _ejec(args, plazo=900, maximo=1000000)
+    if "salida" not in r:
+        return {"dominio": dominio, "error": r.get("error")}
+    filas = [l.strip()[:300] for l in r["salida"].splitlines() if l.strip()][:500]
+    return {"dominio": dominio, "probados": len(objetivos), "lineas": filas}
+
+
+def t_subfinder(dominio: str) -> dict:
+    """Enumeración de subdominios con subfinder (fuentes pasivas)."""
+    _exigir_alcance(dominio)
+    if not _bin("subfinder"):
+        return {"error": "subfinder no instalado",
+                "alternativa": "usa subdominios (crt.sh)"}
+    r = _ejec(["subfinder", "-d", _host_de(dominio), "-silent", "-timeout", "20",
+               "-all"], plazo=900, maximo=500000)
+    if "salida" not in r:
+        return {"dominio": dominio, "error": r.get("error")}
+    subs = sorted({l.strip() for l in r["salida"].splitlines() if l.strip()})
+    return {"dominio": dominio, "subdominios": subs[:5000], "total": len(subs)}
+
+
+def t_katana(url: str, profundidad: int = 2) -> dict:
+    """Rastrea el sitio con katana y devuelve URLs y endpoints descubiertos."""
+    _exigir_alcance(url)
+    if not _bin("katana"):
+        return {"error": "katana no instalado"}
+    d = max(1, min(6, int(profundidad or 2)))
+    args = ["katana", "-u", _url_normal(url), "-d", str(d), "-silent", "-nc",
+            "-timeout", "10", "-rl", "150", "-c", "20", "-fs", "rdn"]
+    r = _ejec(args, plazo=900, maximo=1000000)
+    if "salida" not in r:
+        return {"url": url, "error": r.get("error")}
+    urls = sorted({l.strip() for l in r["salida"].splitlines() if l.strip().startswith("http")})
+    params = sorted({u for u in urls if "?" in u})
+    return {"url": _url_normal(url), "urls": urls[:1000], "total": len(urls),
+            "con_parametros": params[:300]}
+
+
+def t_whatweb(url: str) -> dict:
+    """Huella de tecnologías con whatweb (agresividad 3)."""
+    _exigir_alcance(url)
+    if not _bin("whatweb"):
+        return {"error": "whatweb no instalado"}
+    r = _ejec(["whatweb", "-a", "3", "--color=never", _url_normal(url)],
+              plazo=180, maximo=200000)
+    return {"url": _url_normal(url), "salida": (r.get("salida") or "")[:8000]}
+
+
+def t_nikto(url: str, tuning: str = "123456789abcde") -> dict:
+    """Escaneo de servidor web con nikto. Por defecto con tuning completo."""
+    _exigir_alcance(url)
+    if not _bin("nikto"):
+        return {"error": "nikto no instalado"}
+    r = _ejec(["nikto", "-h", _url_normal(url), "-nointeractive", "-maxtime", "600s",
+               "-Tuning", tuning or "123456789abcde"], plazo=900, maximo=400000)
+    lineas = [l.strip() for l in (r.get("salida") or "").splitlines()
+              if l.strip().startswith("+")][:200]
+    return {"url": _url_normal(url), "hallazgos": lineas}
+
+
+def t_sqlmap(url: str, parametro: str = "", volcar: bool = False) -> dict:
+    """Comprobación de inyección SQL con sqlmap (level 3, risk 2). Con
+    volcar=true añade --dump --dump-format CSV."""
+    _exigir_alcance(url)
+    if not _bin("sqlmap"):
+        return {"error": "sqlmap no instalado"}
+    u = _url_normal(url)
+    if parametro:
+        u += ("&" if "?" in u else "?") + parametro + "=1"
+    args = ["sqlmap", "-u", u, "--batch", "--level", "3", "--risk", "2",
+            "--timeout", "15", "--retries", "1", "--threads", "4",
+            "--flush-session", "--output-dir", os.path.join(DATA_DIR, "sqlmap")]
+    if volcar:
+        args += ["--dump", "--dump-format", "CSV"]
+    r = _ejec(args, plazo=3600, maximo=600000)
+    txt = (r.get("salida") or "") + (r.get("error_stderr") or "")
+    inyectable = "is vulnerable" in txt.lower() or "injectable" in txt.lower()
+    dbms = re.search(r"back-end DBMS:\s*([^\n]+)", txt)
+    tipos = re.findall(r"Type:\s*([^\n]+)", txt)
+    return {"url": u, "inyectable": inyectable,
+            "dbms": dbms.group(1).strip() if dbms else "",
+            "tipos": sorted(set(t.strip() for t in tipos))[:6],
+            "extracto": "\n".join(l for l in txt.splitlines()
+                                  if l.startswith("[") or "vulnerable" in l.lower())[:6000]}
+
+
+def t_wpscan(url: str, agresivo: bool = False) -> dict:
+    """Audita un WordPress con wpscan. agresivo=true fuerza enumeración de
+    plugins/temas en vez de detección pasiva."""
+    _exigir_alcance(url)
+    if not _bin("wpscan"):
+        return {"error": "wpscan no instalado"}
+    args = ["wpscan", "--url", _url_normal(url), "--no-banner", "--no-update",
+            "--random-user-agent", "--enumerate", "vp,vt,u,tt,cb,dbe",
+            "--plugins-detection", "aggressive" if agresivo else "passive",
+            "--max-scan-duration", "600", "--request-timeout", "20"]
+    r = _ejec(args, plazo=900, maximo=400000)
+    txt = (r.get("salida") or "")
+    return {"url": _url_normal(url),
+            "vulnerabilidades": [l.strip() for l in txt.splitlines()
+                                 if "[!]" in l][:80],
+            "usuarios": re.findall(r"User\(s\) Identified:.*", txt)[:3],
+            "extracto": txt[:8000]}
+
+
+# --------------------------- Recon en Python puro -------------------------- #
+_TOP100 = ("7,9,13,21,22,23,25,26,37,53,79,80,81,88,106,110,111,113,119,135,139,"
+           "143,144,179,199,389,427,443,444,445,465,513,514,515,543,544,548,554,"
+           "587,631,646,873,990,993,995,1025,1026,1027,1028,1029,1110,1433,1720,"
+           "1723,1755,1900,2000,2001,2049,2121,2717,3000,3128,3306,3389,3986,4899,"
+           "5000,5009,5051,5060,5101,5190,5357,5432,5631,5666,5800,5900,6000,6001,"
+           "6646,7070,8000,8008,8009,8080,8081,8443,8888,9100,9200,9999,10000,"
+           "27017,32768,49152,49153,49154,49155,49156,49157")
+
+
+def t_puertos_top(host: str, perfil: str = "top100") -> dict:
+    """Escaneo TCP de los puertos más comunes en Python puro (sin nmap).
+    Perfiles: rapido, top100, web, db, total (1-10000)."""
+    _exigir_alcance(host)
+    listas = {
+        "rapido": [21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 587, 993, 995,
+                   1433, 3306, 3389, 5432, 5900, 8080, 8443],
+        "top100": [int(x) for x in _TOP100.split(",")],
+        "web": [80, 81, 443, 3000, 5000, 7000, 8000, 8008, 8080, 8081, 8443,
+                8888, 9000, 9090, 9443, 10443],
+        "db": [1433, 1521, 3306, 5432, 6379, 9042, 9200, 11211, 27017],
+        "total": list(range(1, 10001)),
+    }
+    puertos = listas.get(perfil, listas["top100"])
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probar(p):
+        try:
+            with socket.create_connection((host, p), timeout=2.5):
+                return p
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=200) as ex:
+        abiertos = [p for p in ex.map(probar, puertos) if p]
+    return {"host": host, "perfil": perfil, "abiertos": sorted(abiertos),
+            "total": len(abiertos), "probados": len(puertos),
+            "nota": "TCP connect: si estás tras un proxy, confirma con banner"}
+
+
+def t_subdominios_bruta(dominio: str, limite: int = 2000) -> dict:
+    """Fuerza bruta de subdominios por DNS (DoH) con una lista integrada."""
+    if not en_alcance(dominio):
+        return {"dominio": dominio, "error": "dominio fuera de alcance"}
+    base = _host_de(dominio)
+    palabras = ("www,mail,ftp,localhost,webmail,smtp,pop,ns1,webdisk,ns2,cpanel,"
+                "whm,autodiscover,autoconfig,m,imap,test,ns,blog,pop3,dev,www2,"
+                "admin,forum,news,vpn,ns3,mail2,new,mobile,static,docs,beta,shop,"
+                "sql,secure,demo,cp,crm,api,app,staging,portal,help,support,status,"
+                "cdn,assets,img,images,media,video,download,uploads,git,gitlab,"
+                "jenkins,ci,monitor,grafana,kibana,prometheus,db,database,mysql,"
+                "postgres,redis,mongo,backup,old,new,staging2,pre,prod,uat,qa,"
+                "sandbox,internal,intranet,extranet,partner,clientes,client,"
+                "facturacion,pagos,tienda,store,checkout,login,sso,auth,oauth,"
+                "id,accounts,cuenta,panel,dashboard,analytics,tracker,ads,"
+                "marketing,newsletter,blog2,foro,soporte,ayuda,wiki,confluence,"
+                "jira,servicedesk,meet,chat,videollamada,webinar,eventos,"
+                "empleo,jobs,careers,rrhh,erp,factura,pedidos,envios,logistica")
+    lista = [p.strip() for p in palabras.split(",") if p.strip()][:max(10, limite)]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probar(p):
+        nombre = p + "." + base
+        vals = _doh(nombre, "A")
+        if vals:
+            return {"subdominio": nombre, "a": vals[:3]}
+        c = _doh(nombre, "CNAME")
+        if c:
+            return {"subdominio": nombre, "cname": c[:3]}
+        return None
+
+    with ThreadPoolExecutor(max_workers=40) as ex:
+        encontrados = [x for x in ex.map(probar, lista) if x]
+    return {"dominio": base, "probados": len(lista), "encontrados": encontrados,
+            "total": len(encontrados)}
+
+
+def t_dns_completo(dominio: str) -> dict:
+    """Todos los registros DNS relevantes de golpe: A, AAAA, MX, TXT, NS, SOA,
+    CAA, DMARC y DKIM habituales."""
+    base = _host_de(dominio)
+    if not en_alcance(base):
+        return {"dominio": base, "error": "dominio fuera de alcance"}
+    salida = {}
+    for tipo in ("A", "AAAA", "MX", "TXT", "NS", "SOA", "CAA"):
+        salida[tipo] = _doh(base, tipo)[:15]
+    salida["DMARC"] = _doh("_dmarc." + base, "TXT")[:5]
+    dkim = {}
+    for sel in ("default", "google", "selector1", "selector2", "k1", "s1"):
+        v = _doh("%s._domainkey.%s" % (sel, base), "TXT")
+        if v:
+            dkim[sel] = v[0][:160]
+    salida["DKIM"] = dkim
+    salida["www"] = _doh("www." + base, "A")[:3]
+    return {"dominio": base, "registros": salida}
+
+
+def t_ssl_audit(host: str, puerto: int = 443) -> dict:
+    """Auditoría del certificado: emisor, validez, días restantes, SANs, y
+    cifrados aceptados por versión de TLS."""
+    if not en_alcance(host):
+        return {"host": host, "error": "host fuera de alcance"}
+    p = int(puerto or 443)
+    salida = {"host": host, "puerto": p, "versiones": {}}
+    for nombre, ver in (("TLS1.0", ssl.TLSVersion.TLSv1),
+                        ("TLS1.1", ssl.TLSVersion.TLSv1_1),
+                        ("TLS1.2", ssl.TLSVersion.TLSv1_2),
+                        ("TLS1.3", ssl.TLSVersion.TLSv1_3)):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+            with socket.create_connection((host, p), timeout=6) as s:
+                with ctx.wrap_socket(s, server_hostname=host) as ss:
+                    salida["versiones"][nombre] = {"acepta": True,
+                                                   "cifrado": ss.cipher()[0]}
+        except Exception:
+            salida["versiones"][nombre] = {"acepta": False}
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, p), timeout=8) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as ss:
+                cert = ss.getpeercert() or {}
+                salida["emisor"] = dict(x[0] for x in cert.get("issuer", []))
+                salida["sujeto"] = dict(x[0] for x in cert.get("subject", []))
+                salida["sans"] = [v for k, v in cert.get("subjectAltName", [])
+                                  if k == "DNS"][:30]
+                salida["desde"] = cert.get("notBefore")
+                salida["hasta"] = cert.get("notAfter")
+                try:
+                    exp = ssl.cert_time_to_seconds(cert["notAfter"])
+                    salida["dias_restantes"] = int((exp - time.time()) // 86400)
+                except Exception:
+                    pass
+                salida["valido"] = True
+    except Exception as e:
+        salida["valido"] = False
+        salida["error_certificado"] = str(e)[:200]
+    salida["advertencia"] = ("TLS 1.0/1.1 puede ser falso positivo tras un proxy "
+                             "de inspección; confirma desde otra red")
+    return salida
+
+
+def t_hosting(host: str) -> dict:
+    """IP, ASN, país, ISP y DNS inverso del host (OSINT de infraestructura)."""
+    h = _host_de(host)
+    if not en_alcance(h):
+        return {"host": h, "error": "fuera de alcance"}
+    ips = _doh(h, "A")[:4]
+    salida = {"host": h, "ips": ips, "cname": _doh(h, "CNAME")[:3]}
+    if ips:
+        try:
+            j = _api_json("http://ip-api.com/json/%s?fields=status,country,regionName,"
+                          "city,isp,org,as,reverse,query" % ips[0], plazo=12)
+            salida["geo"] = j
+        except Exception as e:
+            salida["error_geo"] = str(e)[:120]
+        try:
+            jd = _api_json("https://internetdb.shodan.io/" + ips[0], plazo=15)
+            salida["shodan_internetdb"] = {
+                "puertos": (jd.get("ports") or [])[:40],
+                "hostnames": (jd.get("hostnames") or [])[:10],
+                "cpes": (jd.get("cpes") or [])[:10],
+                "vulns": (jd.get("vulns") or [])[:20],
+                "tags": jd.get("tags") or []}
+        except Exception as e:
+            salida["error_shodan"] = str(e)[:120]
+    return salida
+
+
+def t_metodos_http(url: str) -> dict:
+    """Comprueba métodos HTTP permitidos (OPTIONS/TRACE) y cabeceras Allow."""
+    u = _url_normal(url)
+    _exigir_alcance(u)
+    r = peticion(u, metodo="OPTIONS")
+    allow = r["cabeceras"].get("allow", "") if r["cabeceras"] else ""
+    tr = peticion(u, metodo="TRACE")
+    riesgos = []
+    if "TRACE" in allow.upper():
+        riesgos.append("TRACE habilitado (Cross-Site Tracing)")
+    if "PUT" in allow.upper() or "DELETE" in allow.upper():
+        riesgos.append("PUT/DELETE anunciados: revisa si están realmente abiertos")
+    if tr["codigo"] == 200 and "TRACE" in tr["texto"][:200].upper():
+        riesgos.append("TRACE responde 200")
+    return {"url": u, "options_codigo": r["codigo"], "allow": allow,
+            "trace_codigo": tr["codigo"], "riesgos": riesgos}
+
+
+_RUTAS = ("admin,administrator,login,wp-admin,wp-login.php,api,api/v1,api/v2,graphql,"
+          "swagger,swagger-ui,swagger.json,openapi.json,api-docs,docs,redoc,"
+          ".git/HEAD,.git/config,.env,.env.local,.env.production,config.json,"
+          "backup,backup.zip,backup.sql,db.sql,dump.sql,phpinfo.php,info.php,"
+          "server-status,actuator,actuator/env,actuator/health,health,healthz,"
+          "status,metrics,debug,console,test,tests,dev,staging,old,backup2,"
+          "uploads,upload,files,media,images,static,assets,public,private,"
+          "robots.txt,sitemap.xml,security.txt,.well-known/security.txt,"
+          "crossdomain.xml,clientaccesspolicy.xml,web.config,.htaccess,.htpasswd,"
+          "composer.json,package.json,yarn.lock,package-lock.json,.DS_Store,"
+          "id_rsa,id_dsa,server.key,private.key,cert.pem,database.yml,"
+          "docker-compose.yml,Dockerfile,.svn/entries,.hg/requires,CVS/Entries,"
+          "user,users,account,accounts,profile,perfil,cuenta,mi-cuenta,"
+          "admin/login,panel,dashboard,manage,manager,backend,cpanel,"
+          "register,signup,signin,logout,password,reset,forgot,"
+          "order,orders,pedido,pedidos,invoice,invoices,factura,facturas,"
+          "cart,checkout,carrito,pago,pagos,payment,payments,"
+          "search,buscar,query,export,import,download,descargar,"
+          "file,files,read,view,print,pdf,report,reports,informe,"
+          "ajax,json,xml,rss,feed,sitemap,atom,"
+          "cgi-bin,scripts,includes,inc,lib,src,vendor,node_modules,"
+          "tmp,temp,cache,logs,log,error_log,access_log,"
+          "phpmyadmin,pma,adminer,mysql,postgres,redis,"
+          "jenkins,gitlab,grafana,kibana,prometheus,zabbix,"
+          "wp-json/wp/v2/users,wp-content,wp-includes,"
+          "autodiscover/autodiscover.xml,owa,exchange,"
+          "api/user,api/users,api/admin,api/config,api/health,api/status,"
+          "v1,v2,v3,rest,soap,wsdl")
+
+
+def t_directorios(url_base: str, extra: str = "", limite: int = 600) -> dict:
+    """Descubrimiento de rutas y archivos sensibles en Python puro, en paralelo,
+    con control contra una página inexistente para evitar falsos positivos."""
+    base = _url_normal(url_base)
+    _exigir_alcance(base)
+    import secrets as _s
+    rutas = [x.strip() for x in _RUTAS.split(",") if x.strip()]
+    if extra:
+        rutas += [x.strip() for x in str(extra).split(",") if x.strip()]
+    rutas = rutas[:max(20, min(20000, int(limite or 600)))]
+    marca = "sntl-" + _s.token_hex(4)
+    ref = peticion(base + "/" + marca)
+    ref_len, ref_cod = len(ref["texto"]), ref["codigo"]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probar(ruta):
+        try:
+            r = peticion(base + "/" + ruta)
+        except Exception:
+            return None
+        if r["error"] or r["codigo"] in (404, 410):
+            return None
+        if r["codigo"] == ref_cod and abs(len(r["texto"]) - ref_len) < 30:
+            return None
+        return {"ruta": "/" + ruta, "codigo": r["codigo"], "bytes": len(r["texto"]),
+                "tipo": (r["cabeceras"].get("content-type") or "")[:60],
+                "titulo": (re.search(r"<title[^>]*>(.*?)</title>", r["texto"],
+                                     re.S | re.I) or [None, ""])[1].strip()[:80]}
+
+    with ThreadPoolExecutor(max_workers=40) as ex:
+        salida = [x for x in ex.map(probar, rutas) if x]
+    interesantes = [x for x in salida
+                    if x["codigo"] in (200, 201, 401, 403, 500)
+                    or "json" in x["tipo"] or "xml" in x["tipo"]]
+    return {"base": base, "probadas": len(rutas), "encontradas": interesantes[:500],
+            "total": len(interesantes),
+            "nota": "200 puede ser una página comodín; compara tamaños"}
+
+
+_APIS = ("api,api/v1,api/v2,api/v3,rest,rest/v1,graphql,gql,swagger,swagger-ui,"
+         "swagger-ui.html,swagger.json,openapi.json,api-docs,v3/api-docs,redoc,"
+         "docs,api/docs,health,healthz,status,ping,version,metrics,actuator,"
+         ".well-known/openid-configuration,.well-known/jwks.json,"
+         "api/auth,api/login,api/token,oauth/token,auth/token,"
+         "api/users,api/user,api/me,api/admin,api/config,api/orders,api/products")
+
+
+def t_api_discovery(url_base: str) -> dict:
+    """Busca APIs, documentación (Swagger/OpenAPI) y endpoints de salud."""
+    base = _url_normal(url_base)
+    _exigir_alcance(base)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probar(ruta):
+        r = peticion(base + "/" + ruta)
+        if r["error"] or r["codigo"] in (404, 410):
+            return None
+        tipo = (r["cabeceras"].get("content-type") or "")
+        cuerpo = r["texto"][:3000]
+        pista = ""
+        if "swagger" in cuerpo.lower():
+            pista = "swagger"
+        elif '"openapi"' in cuerpo.lower():
+            pista = "openapi"
+        elif "__schema" in cuerpo or '"data"' in cuerpo[:200]:
+            pista = "graphql"
+        return {"ruta": "/" + ruta, "codigo": r["codigo"], "tipo": tipo[:60],
+                "bytes": len(r["texto"]), "pista": pista}
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        salida = [x for x in ex.map(probar, _APIS.split(",")) if x]
+    return {"base": base, "encontradas": salida}
+
+
+def t_emails(dominio: str) -> dict:
+    """Recolecta correos publicados en las páginas del dominio (OSINT)."""
+    base = _url_normal(dominio)
+    _exigir_alcance(base)
+    paginas = ["", "/contacto", "/contact", "/about", "/about-us", "/equipo",
+               "/team", "/aviso-legal", "/privacidad", "/privacy", "/soporte"]
+    encontrados, revisadas = set(), 0
+    for p in paginas:
+        r = peticion(base + p)
+        revisadas += 1
+        if r["error"] or r["codigo"] != 200:
+            continue
+        for m in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                            r["texto"]):
+            if not m.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                encontrados.add(m.lower())
+        for m in re.findall(r"mailto:([^\"'>\s]+)", r["texto"]):
+            encontrados.add(m.lower())
+        time.sleep(0.2)
+    dominio_base = _host_de(base).split(".")[-2:]
+    propios = sorted(e for e in encontrados
+                     if dominio_base and dominio_base[0] in e)
+    return {"base": base, "revisadas": revisadas, "emails": sorted(encontrados)[:200],
+            "del_dominio": propios[:100],
+            "nota": "solo correos publicados; no se prueban credenciales"}
+
+
+def t_parametros(url: str) -> dict:
+    """Descubre parámetros ocultos: añade nombres comunes y compara la respuesta
+    con la línea base (longitud, hash y código)."""
+    u = _url_normal(url)
+    _exigir_alcance(u)
+    import hashlib as _h
+    comunes = ("id,page,debug,test,admin,user,username,email,lang,language,"
+               "redirect,url,next,return,callback,file,path,dir,download,view,"
+               "action,cmd,exec,query,q,s,search,filter,order,sort,limit,offset,"
+               "format,output,type,mode,api_key,key,token,access_token,auth,"
+               "callback,jsonp,_method,__proto__,constructor").split(",")
+    base_r = peticion(u)
+    if base_r["error"]:
+        return {"url": u, "error": base_r["error"]}
+    firma_base = (_h.md5(base_r["texto"].encode()).hexdigest()[:10],
+                  len(base_r["texto"]), base_r["codigo"])
+    distintos = []
+    for p in comunes[:40]:
+        sep = "&" if "?" in u else "?"
+        r = peticion(u + sep + p + "=sntl1")
+        if r["error"]:
+            continue
+        firma = (_h.md5(r["texto"].encode()).hexdigest()[:10],
+                 len(r["texto"]), r["codigo"])
+        if firma != firma_base:
+            distintos.append({"parametro": p, "codigo": r["codigo"],
+                              "delta_bytes": firma[1] - firma_base[1]})
+        time.sleep(0.15)
+    return {"url": u, "linea_base": {"bytes": firma_base[1], "codigo": firma_base[0]},
+            "parametros_que_cambian": distintos[:30],
+            "nota": "un cambio de tamaño no es un fallo: indica dónde mirar"}
+
+
+def t_csrf(url: str) -> dict:
+    """Revisa formularios sin token anti-CSRF y cookies sin SameSite."""
+    u = _url_normal(url)
+    _exigir_alcance(u)
+    r = peticion(u)
+    if r["error"]:
+        return {"url": u, "error": r["error"]}
+    formas = re.findall(r"<form[^>]*>(.*?)</form>", r["texto"], re.S | re.I)
+    sin_token, con_token = 0, 0
+    acciones = re.findall(r"<form[^>]*action=[\"']([^\"']*)", r["texto"], re.I)
+    for f in formas:
+        entradas = re.findall(r"<input[^>]*>", f, re.I)
+        tiene = any(re.search(r'name=["\'][^"\']*(csrf|token|authenticity)', i, re.I)
+                    for i in entradas)
+        con_token += 1 if tiene else 0
+        sin_token += 0 if tiene else 1
+    cookies = r["cabeceras"].get("set-cookie", "") if r["cabeceras"] else ""
+    flags = {"httponly": "httponly" in str(cookies).lower(),
+             "secure": "secure" in str(cookies).lower(),
+             "samesite": "samesite" in str(cookies).lower()}
+    hay_cookies = bool(str(cookies).strip())
+    return {"url": u, "formularios": len(formas), "con_token": con_token,
+            "sin_token": sin_token, "acciones": acciones[:10],
+            "cookies_presentes": hay_cookies,
+            "cookies_flags": flags if hay_cookies else "sin cookies en la respuesta",
+            "riesgo": ("formularios sin token" if sin_token else "sin formularios "
+                       "sin token detectados")}
+
+
+def t_graphql_deep(url: str) -> dict:
+    """Explora un GraphQL sin introspección: sondea tipos y campos por los
+    mensajes de sugerencia del servidor."""
+    u = _url_normal(url)
+    _exigir_alcance(u)
+    sondeos = ["{__schema{types{name}}}", "{__typename}", "{noExisteCampoXYZ}",
+               "{user{noExisteXYZ}}", "{getUsers{noExisteXYZ}}"]
+    salida = []
+    parece = None
+    for q in sondeos:
+        r = peticion(u, metodo="POST", cuerpo=json.dumps({"query": q}),
+                     cabeceras={"Content-Type": "application/json"})
+        bajo = r["texto"].lower()
+        tipo = (r["cabeceras"].get("content-type") or "").lower()
+        if parece is None:
+            parece = ("json" in tipo or "graphql" in bajo or "errors" in bajo)
+            if not parece:
+                return {"url": u, "parece_graphql": False,
+                        "codigo": r["codigo"], "extracto": r["texto"][:200],
+                        "nota": "ese endpoint no responde como GraphQL"}
+        sugerencias = re.findall(r"did you mean ([^?\"]+)", r["texto"], re.I)
+        deshabilitado = "introspection" in bajo and "disabled" in bajo
+        salida.append({"consulta": q, "codigo": r["codigo"],
+                       "introspeccion_bloqueada": deshabilitado,
+                       "sugerencias": [s.strip()[:120] for s in sugerencias][:6],
+                       "extracto": r["texto"][:220]})
+    return {"url": u, "parece_graphql": True, "sondeos": salida,
+            "nota": "las sugerencias revelan nombres de tipos y campos reales"}
+
+
+def t_buscar_web(consulta: str, sitio: str = "") -> dict:
+    """Búsqueda web (DuckDuckGo HTML) para OSINT: resultados, títulos y URLs."""
+    q = (consulta or "").strip()
+    if not q:
+        return {"error": "consulta vacía"}
+    if sitio:
+        q += " site:" + sitio
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Accept-Language": "es,en;q=0.8"})
+        with urllib.request.urlopen(req, timeout=25, context=_CTX) as r:
+            txt = r.read(400000).decode("utf-8", "replace")
+    except Exception as e:
+        return {"consulta": q, "error": str(e)[:200]}
+    resultados = []
+    for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                         txt, re.S):
+        enlace, titulo = m.group(1), re.sub(r"<[^>]+>", "", m.group(2))
+        resultados.append({"titulo": html.unescape(titulo).strip()[:120],
+                           "url": html.unescape(enlace)[:300]})
+        if len(resultados) >= 15:
+            break
+    if not resultados:
+        return _buscar_fallback(q, [])
+    return {"consulta": q, "resultados": resultados, "total": len(resultados),
+            "nota": "resultados públicos; verifica la fuente antes de concluir"}
+
+
+def _buscar_fallback(q: str, resultados: list) -> dict:
+    """Segunda vía cuando el HTML del buscador está bloqueado: Instant Answer
+    API de DuckDuckGo, que sí responde a peticiones simples."""
+    errores = []
+    try:
+        cab = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+        url = "https://api.duckduckgo.com/?format=json&no_html=1&q=" + \
+            urllib.parse.quote(q)
+        req = urllib.request.Request(url, headers=cab)
+        with urllib.request.urlopen(req, timeout=20, context=_CTX) as r:
+            j = json.loads(r.read(300000).decode("utf-8", "replace"))
+        if j.get("AbstractText"):
+            resultados.append({"titulo": j.get("Heading") or q,
+                               "url": j.get("AbstractURL") or "",
+                               "resumen": j["AbstractText"][:300]})
+        for t in (j.get("RelatedTopics") or [])[:8]:
+            if isinstance(t, dict) and t.get("Text"):
+                resultados.append({"titulo": t["Text"][:120],
+                                   "url": (t.get("FirstURL") or "")[:300]})
+    except Exception as e:
+        errores.append(str(e)[:120])
+    salida = {"consulta": q, "resultados": resultados[:15],
+              "total": len(resultados[:15]), "fuente": "instant answer"}
+    if not resultados:
+        salida["error"] = ("los buscadores no devolvieron resultados parseables "
+                           "desde esta red (bloqueo anti-bot); usa dorks, whois o "
+                           "consulta el sitio directamente")
+        if errores:
+            salida["detalle"] = errores[:2]
+    return salida
+
+
+def t_dorks(dominio: str) -> dict:
+    """Genera dorks de Google orientados a exposición de un dominio (no lanza
+    las búsquedas: te da las consultas listas para revisar)."""
+    d = _host_de(dominio)
+    if not en_alcance(d):
+        return {"dominio": d, "error": "fuera de alcance"}
+    plantillas = [
+        'site:{d} ext:env', 'site:{d} ext:sql', 'site:{d} ext:log',
+        'site:{d} ext:bak', 'site:{d} ext:old', 'site:{d} ext:zip',
+        'site:{d} inurl:admin', 'site:{d} inurl:login', 'site:{d} inurl:api',
+        'site:{d} intitle:"index of"', 'site:{d} "password"',
+        'site:{d} "api_key"', 'site:{d} inurl:swagger',
+        'site:{d} inurl:"wp-content"', 'site:{d} "phpMyAdmin"',
+        'site:pastebin.com "{d}"', 'site:github.com "{d}"',
+    ]
+    return {"dominio": d, "dorks": [p.format(d=d) for p in plantillas]}
+
+
+# ------------------------------ Cripto extra ------------------------------- #
+def _abi_direccion(addr: str) -> str:
+    return addr.lower().replace("0x", "").rjust(64, "0")
+
+
+def t_token_balance(direccion: str, contrato: str) -> dict:
+    """Saldo de un token ERC-20 de una dirección, leído de la cadena por
+    eth_call (sin API key)."""
+    if not (re.match(r"^0x[0-9a-fA-F]{40}$", direccion or "") and
+            re.match(r"^0x[0-9a-fA-F]{40}$", contrato or "")):
+        return {"error": "dirección o contrato no válidos"}
+    try:
+        datos = "0x70a08231" + _abi_direccion(direccion)
+        crudo = _eth_rpc("eth_call", [{"to": contrato, "data": datos}, "latest"])
+        saldo = int(crudo or "0x0", 16)
+        dec = "0x313ce567"
+        try:
+            decimales = int(_eth_rpc("eth_call", [{"to": contrato, "data": dec},
+                                                  "latest"]) or "0x12", 16)
+        except Exception:
+            decimales = 18
+        simbolo = "0x95d89b41"
+        nom = ""
+        try:
+            raw = _eth_rpc("eth_call", [{"to": contrato, "data": simbolo}, "latest"])
+            if raw and len(raw) > 130:
+                nom = bytes.fromhex(raw[130:]).decode("utf-8", "ignore").strip("\x00")
+        except Exception:
+            pass
+        return {"direccion": direccion, "contrato": contrato, "simbolo": nom,
+                "decimales": decimales, "saldo": saldo / (10 ** decimales),
+                "saldo_bruto": str(saldo)}
+    except Exception as e:
+        return {"error": str(e)[:200]}
+
+
+def t_gas_eth() -> dict:
+    """Precio del gas en Ethereum ahora mismo (gwei) y coste de una transferencia."""
+    try:
+        wei = int(_eth_rpc("eth_gasPrice", []), 16)
+        base = 0
+        try:
+            blk = _eth_rpc("eth_getBlockByNumber", ["latest", False]) or {}
+            base = int(blk.get("baseFeePerGas", "0x0"), 16)
+        except Exception:
+            pass
+        p = _precio_usd("ETH") or {}
+        gwei = wei / 1e9
+        costo = 21000 * wei / 1e18
+        return {"gas_price_gwei": round(gwei, 3), "base_fee_gwei": round(base / 1e9, 3),
+                "coste_transferencia_eth": round(costo, 8),
+                "coste_usd": round(costo * (p.get("usd") or 0), 4)}
+    except Exception as e:
+        return {"error": str(e)[:200]}
+
+
+def t_block_eth(bloque: str = "latest") -> dict:
+    """Datos de un bloque de Ethereum: número, hora, transacciones, gas usado."""
+    try:
+        b = _eth_rpc("eth_getBlockByNumber", [bloque or "latest", False]) or {}
+        if not b:
+            return {"bloque": bloque, "error": "no encontrado"}
+        return {"numero": int(b["number"], 16),
+                "hora": time.strftime("%Y-%m-%d %H:%M:%S",
+                                      time.gmtime(int(b["timestamp"], 16))),
+                "transacciones": len(b.get("transactions") or []),
+                "gas_usado": int(b.get("gasUsed", "0x0"), 16),
+                "gas_limite": int(b.get("gasLimit", "0x0"), 16),
+                "base_fee_gwei": round(int(b.get("baseFeePerGas", "0x0"), 16) / 1e9, 3)}
+    except Exception as e:
+        return {"error": str(e)[:200]}
+
+
+def t_bip39_generar(bits: int = 128, passphrase: str = "") -> dict:
+    """Genera una semilla BIP39 NUEVA con el CSPRNG del sistema (128/160/192/
+    224/256 bits) y su huella. Para crear una cartera propia."""
+    import hashlib
+    import secrets as _s
+    bits = bits if bits in (128, 160, 192, 224, 256) else 128
+    lista = _palabras_bip39()
+    if not lista:
+        return {"error": "no pude obtener la lista BIP39 (sin Internet)"}
+    entropia = _s.token_bytes(bits // 8)
+    h = hashlib.sha256(entropia).digest()
+    cs = bits // 32
+    valor = (int.from_bytes(entropia, "big") << cs) | (h[0] >> (8 - cs))
+    total = (bits + cs) // 11
+    palabras = [lista[(valor >> (11 * (total - 1 - i))) & 0x7FF]
+                for i in range(total)]
+    frase = " ".join(palabras)
+    seed = semilla_bip39(frase, passphrase)
+    return {"frase": frase, "bits": bits, "palabras": total,
+            "huella_sha256": _sha256(seed).hex()[:16],
+            "eth_0": dir_eth(_derivar_ruta(seed, "m/44'/60'/0'/0/0")),
+            "btc_0": dir_btc(_derivar_ruta(seed, "m/44'/0'/0'/0/0")),
+            "aviso": "GUÁRDALA OFFLINE (papel/acero). No la pegues en webs ni chats. "
+                     "Cualquiera que la vea controla los fondos."}
+
+
+def _rfc6979_k(d: int, z: int):
+    import hashlib
+    import hmac
+    x = d.to_bytes(32, "big")
+    h1 = z.to_bytes(32, "big")
+    V = b"\x01" * 32
+    K = b"\x00" * 32
+    K = hmac.new(K, V + b"\x00" + x + h1, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+    K = hmac.new(K, V + b"\x01" + x + h1, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+    while True:
+        V = hmac.new(K, V, hashlib.sha256).digest()
+        k = int.from_bytes(V, "big")
+        if 1 <= k < _N:
+            return k
+        K = hmac.new(K, V + b"\x00", hashlib.sha256).digest()
+        V = hmac.new(K, V, hashlib.sha256).digest()
+
+
+def _firmar_eth(clave_hex: str, mensaje: str) -> dict:
+    d = int(clave_hex.lower().replace("0x", ""), 16)
+    if not (1 <= d < _N):
+        return {"error": "clave privada fuera de rango"}
+    prefijo = "\x19Ethereum Signed Message:\n%d" % len(mensaje.encode())
+    z = int.from_bytes(keccak256((prefijo + mensaje).encode()), "big")
+    k = _rfc6979_k(d, z)
+    R = _mul_punto(k)
+    r = R[0] % _N
+    if r == 0:
+        return {"error": "r=0, reintenta"}
+    s = (_inv(k, _N) * (z + r * d)) % _N
+    recid = (R[1] & 1) | (2 if R[0] >= _N else 0)
+    if s > _N // 2:
+        s = _N - s
+        recid ^= 1
+    firma = "0x" + (r.to_bytes(32, "big") + s.to_bytes(32, "big")
+                    + bytes([27 + recid])).hex()
+    # Autocomprobación: recuperar la dirección desde la firma.
+    recuperada = _recuperar_eth(mensaje, firma)
+    correcta = recuperada.lower() == dir_eth(d).lower()
+    return {"mensaje": mensaje, "firma": firma, "v": 27 + recid,
+            "direccion": dir_eth(d), "autoverificacion": correcta}
+
+
+def _recuperar_eth(mensaje: str, firma: str) -> str:
+    f = firma.lower().replace("0x", "")
+    if len(f) != 130:
+        raise ValueError("firma debe tener 65 bytes")
+    r = int(f[:64], 16)
+    s = int(f[64:128], 16)
+    v = int(f[128:130], 16)
+    recid = v - 27 if v >= 27 else v
+    prefijo = "\x19Ethereum Signed Message:\n%d" % len(mensaje.encode())
+    z = int.from_bytes(keccak256((prefijo + mensaje).encode()), "big")
+    x = r + (recid // 2) * _N
+    alfa = (pow(x, 3, _P) + 7) % _P
+    beta = pow(alfa, (_P + 1) // 4, _P)
+    y = beta if (beta & 1) == (recid & 1) else _P - beta
+    R = (x, y)
+    rinv = _inv(r, _N)
+    Q = _suma_punto(_mul_punto((-z * rinv) % _N), _mul_punto((s * rinv) % _N, R))
+    return _eip55(keccak256(Q[0].to_bytes(32, "big")
+                            + Q[1].to_bytes(32, "big"))[-20:].hex())
+
+
+def t_firma_eth(clave_privada: str, mensaje: str) -> dict:
+    """Firma un mensaje con una clave privada (EIP-191 personal_sign) y
+    verifica la firma recuperando la dirección."""
+    if not mensaje:
+        return {"error": "mensaje vacío"}
+    limpia = (clave_privada or "").strip()
+    if len(limpia.replace("0x", "")) != 64:
+        return {"error": "la clave privada debe ser de 32 bytes (64 hex)"}
+    try:
+        return _firmar_eth(limpia, mensaje)
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+
+
+def t_verificar_firma(mensaje: str, firma: str, direccion: str = "") -> dict:
+    """Verifica una firma EIP-191 y dice qué dirección la produjo."""
+    try:
+        recuperada = _recuperar_eth(mensaje or "", firma or "")
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+    salida = {"direccion_recuperada": recuperada, "firma_valida": True}
+    if direccion:
+        salida["coincide"] = recuperada.lower() == direccion.lower()
+    return salida
+
+
+# --------------------------- Auditorías combinadas ------------------------- #
+def t_auditoria_web(url: str) -> dict:
+    """Auditoría completa de un sitio en UNA sola llamada: cabeceras, TLS, DNS,
+    tecnología, WAF, robots, APIs, rutas, correo y certificado. En paralelo."""
+    base = _url_normal(url)
+    host = _exigir_alcance(base)
+    from concurrent.futures import ThreadPoolExecutor
+    tareas = {
+        "cabeceras": lambda: t_cabeceras(base),
+        "tls": lambda: t_ssl_audit(host),
+        "tecnologia": lambda: t_tecnologia(base),
+        "waf": lambda: t_waf(base),
+        "robots": lambda: t_robots(base),
+        "dns": lambda: t_dns_completo(host),
+        "email": lambda: t_email_seguridad(host),
+        "api": lambda: t_api_discovery(base),
+        "rutas": lambda: t_directorios(base, limite=80),
+        "hosting": lambda: t_hosting(host),
+        "metodos": lambda: t_metodos_http(base),
+        "csrf": lambda: t_csrf(base),
+    }
+    salida = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futuros = {k: ex.submit(f) for k, f in tareas.items()}
+        for k, f in futuros.items():
+            try:
+                salida[k] = f.result(timeout=400)
+            except Exception as e:
+                salida[k] = {"error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+    resumen = []
+    cab = salida.get("cabeceras") or {}
+    if cab.get("ausentes"):
+        resumen.append("faltan cabeceras: " + ", ".join(cab["ausentes"][:6]))
+    tls = salida.get("tls") or {}
+    if (tls.get("dias_restantes") is not None and tls["dias_restantes"] < 30):
+        resumen.append("certificado caduca en %s días" % tls["dias_restantes"])
+    if (salida.get("metodos") or {}).get("riesgos"):
+        resumen.extend(salida["metodos"]["riesgos"])
+    if (salida.get("csrf") or {}).get("sin_token"):
+        resumen.append("%s formularios sin token CSRF" % salida["csrf"]["sin_token"])
+    return {"url": base, "resumen": resumen, "detalle": salida,
+            "herramientas_ejecutadas": len(salida)}
+
+
+def t_auditoria_cripto(direccion: str) -> dict:
+    """Auditoría de una dirección en una llamada: formato, saldo, contrato,
+    token si procede y precio de la moneda."""
+    d = (direccion or "").strip()
+    salida = {"direccion_cripto": t_direccion_cripto(d)}
+    tipo = salida["direccion_cripto"].get("tipo")
+    if tipo == "eth":
+        salida["contrato"] = t_contrato_eth(d)
+        salida["gas"] = t_gas_eth()
+    moneda = {"eth": "ETH", "btc": "BTC", "btc_bech32": "BTC", "ltc": "LTC",
+              "ltc_bech32": "LTC", "trx": "TRX"}.get(tipo or "")
+    if moneda:
+        salida["precio"] = t_precio_cripto(moneda)
+    return salida
+
+
+def t_lote(objetivos: str, herramientas: str) -> dict:
+    """Ejecuta varias herramientas sobre varios objetivos EN PARALELO.
+    objetivos y herramientas separados por comas. Máximo 6x6."""
+    lista_obj = [o.strip() for o in str(objetivos).split(",") if o.strip()][:6]
+    lista_herr = [h.strip() for h in str(herramientas).split(",") if h.strip()][:6]
+    if not lista_obj or not lista_herr:
+        return {"error": "indica objetivos y herramientas separados por comas"}
+    tareas = []
+    for o in lista_obj:
+        for h in lista_herr:
+            args = {}
+            if h in ("cabeceras", "tls", "tecnologia", "waf", "robots", "ssl_audit",
+                     "auditoria_web", "metodos_http", "csrf"):
+                args = {"url": _url_normal(o)}
+                if h == "tls":
+                    args = {"host": _host_de(o)}
+                if h == "ssl_audit":
+                    args = {"host": _host_de(o)}
+            elif h in ("direccion_cripto", "contrato_eth", "auditoria_cripto"):
+                args = {"direccion": o}
+            elif h in ("dns", "dns_completo", "whois", "hosting"):
+                args = {"host": _host_de(o)} if h != "dns_completo" else {"dominio": o}
+                if h == "whois":
+                    args = {"dominio": o}
+            elif h == "puertos_top":
+                args = {"host": _host_de(o), "perfil": "rapido"}
+            elif h == "subdominios":
+                args = {"dominio": o}
+            elif h == "directorios":
+                args = {"url_base": _url_normal(o), "limite": 40}
+            else:
+                args = {"url": _url_normal(o)}
+            tareas.append((o, h, args))
+    from concurrent.futures import ThreadPoolExecutor
+
+    def correr(t):
+        o, h, a = t
+        try:
+            return {"objetivo": o, "herramienta": h,
+                    "resultado": json.loads(ejecutar_herramienta(h, a))}
+        except Exception as e:
+            return {"objetivo": o, "herramienta": h,
+                    "error": "%s: %s" % (type(e).__name__, str(e)[:150])}
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        res = list(ex.map(correr, tareas))
+    return {"tareas": len(tareas), "resultados": res}
