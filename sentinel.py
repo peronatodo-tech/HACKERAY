@@ -4775,11 +4775,12 @@ def t_prueba_login(sitio='bcgame', usuario='', password='', variante='1'):
         c = json.dumps({'operationName': 'Login', 'variables': {'email': usuario, 'password': password},
                     'query': 'mutation L($email: String!, $password: String!) { login(email: $email, password: $password) { token } }'})
     else:
-        url = 'https://api.bc.game/api/auth/login'
+        url = 'https://bc.game/api/auth/login'
         cab = {'Content-Type': 'application/json', 'Origin': 'https://bc.game', 'Referer': 'https://bc.game/'}
         v = str(variante or '1')
         campo = 'email' if v == '2' else ('account' if v == '3' else 'username')
         c = json.dumps({campo: usuario, 'password': password})
+    cab.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'application/json, text/plain, */*', 'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'})
     req = urllib.request.Request(url, data=c.encode(), headers=cab, method='POST')
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
@@ -4793,7 +4794,78 @@ def t_prueba_login(sitio='bcgame', usuario='', password='', variante='1'):
     return {'sitio': s, 'variante': str(variante), 'codigo': cod, 'cuerpo': txt[:1500]}
 
 
+def _dk():
+    try:
+        return open('/data/decodo.txt', encoding='utf-8').read().strip()
+    except Exception:
+        return ''
+
+
+def _dproxy():
+    c = _dk()
+    if not c or ':' not in c:
+        return None
+    u, pw = c.split(':', 1)
+    return 'http://%s:%s@unblock.decodo.com:60000' % (u, pw)
+
+
+def _decodo(url, metodo='GET', cuerpo='', geo='', sesion='', plazo=90):
+    px = _dproxy()
+    if not px:
+        return {'error': 'falta /data/decodo.txt con usuario:password'}
+    q = []
+    if geo:
+        q.append('geo=' + geo)
+    if sesion:
+        q.append('session_id=' + sesion)
+    if q:
+        url = url + ('&' if '?' in url else '?') + '&'.join(q)
+    h = {'User-Agent': UA}
+    d = cuerpo.encode() if cuerpo else None
+    if d:
+        h['Content-Type'] = 'application/json'
+    o = urllib.request.build_opener(urllib.request.ProxyHandler({'http': px, 'https': px}), urllib.request.HTTPSHandler(context=_CTX))
+    r = urllib.request.Request(url, data=d, headers=h, method=metodo.upper())
+    try:
+        with o.open(r, timeout=plazo) as x:
+            t = x.read(3000000).decode('utf-8', 'replace')
+            return {'codigo': getattr(x, 'status', 200), 'bytes': len(t), 'cuerpo': t[:4000]}
+    except urllib.error.HTTPError as e:
+        return {'codigo': e.code, 'cuerpo': (e.read(20000) or b'').decode('utf-8', 'replace')[:1500]}
+    except Exception as e:
+        return {'error': str(e)}
+
+
+def t_decodo_probar():
+    return {'salida': _decodo('https://ip.decodo.com/')}
+
+
+def t_decodo_fetch(url, geo='', sesion='', metodo='GET', cuerpo=''):
+    if not url.startswith('http'):
+        return {'error': 'url invalida'}
+    return _decodo(url, metodo, cuerpo, geo, sesion)
+
+
+def t_decodo_serp(q, motor='google', geo='es'):
+    if not q:
+        return {'error': 'falta consulta'}
+    base = 'https://www.google.com/search?q=' if motor == 'google' else 'https://www.bing.com/search?q='
+    r = _decodo(base + urllib.parse.quote_plus(q), 'GET', '', geo)
+    t = r.get('cuerpo') or ''
+    enl = re.findall('https?://[^"&<> ]+', t)
+    visto = []
+    for e in enl:
+        if 'google.' in e or 'bing.' in e or 'microsoft' in e or 'gstatic' in e:
+            continue
+        if e not in visto:
+            visto.append(e)
+    return {'codigo': r.get('codigo'), 'total': len(visto), 'urls': visto[:30], 'error': r.get('error')}
+
+
 HERRAMIENTAS = {
+    'decodo_probar': t_decodo_probar,
+    'decodo_fetch': t_decodo_fetch,
+    'decodo_serp': t_decodo_serp,
     'lr_saldo': t_lr_saldo,
     'lr_buscar': t_lr_buscar,
     'lr_comprar': t_lr_comprar,
@@ -4928,6 +5000,7 @@ def _f(nombre, desc, props, req):
 
 
 TOOLS = [
+    _f('decodo_probar', 'Comprueba credenciales Decodo devolviendo la IP de salida.', {}, []),    _f('decodo_fetch', 'Descarga una URL por Decodo Site Unblocker con anti-bot y proxy residencial.', {'url':{'type':'string'},'geo':{'type':'string'},'sesion':{'type':'string'},'metodo':{'type':'string'},'cuerpo':{'type':'string'}}, ['url']),    _f('decodo_serp', 'Busca en Google o Bing por Decodo y devuelve URLs.', {'q':{'type':'string'},'motor':{'type':'string'},'geo':{'type':'string'}}, ['q']),
     _f('lr_saldo', 'Saldo y plan de LeakRadar.', {}, []),
     _f('lr_buscar', 'Busca correos filtrados en LeakRadar.', {'dominio': {'type': 'string'}, 'fuerza': {'type': 'string'}, 'desde': {'type': 'string'}, 'usuario': {'type': 'string'}, 'pagina': {'type': 'integer'}, 'tam': {'type': 'integer'}, 'auto': {'type': 'boolean'}}, []),
     _f('lr_comprar', 'Compra pares correo:contrasena por ids separados por coma.', {'ids': {'type': 'string'}}, ['ids']),
