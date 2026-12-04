@@ -4862,7 +4862,63 @@ def t_decodo_serp(q, motor='google', geo='es'):
     return {'codigo': r.get('codigo'), 'total': len(visto), 'urls': visto[:30], 'error': r.get('error')}
 
 
+def _dxk():
+    try:
+        return open('/data/decodo_api.txt', encoding='utf-8').read().strip()
+    except Exception:
+        return ''
+
+
+def _dx(url, geo='es', headless='html', plazo=150):
+    k = _dxk()
+    if not k:
+        return {'error': 'falta /data/decodo_api.txt'}
+    c = json.dumps({'url': url, 'headless': headless, 'geo': geo}).encode()
+    h = {'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json', 'Accept': 'application/json'}
+    r = urllib.request.Request('https://data.decodo.com/v1/scrape', data=c, headers=h, method='POST')
+    try:
+        with urllib.request.urlopen(r, timeout=plazo, context=_CTX) as x:
+            j = json.loads(x.read().decode('utf-8', 'replace') or '{}')
+    except urllib.error.HTTPError as e:
+        return {'codigo': e.code, 'cuerpo': (e.read(10000) or b'').decode('utf-8', 'replace')[:800]}
+    except Exception as e:
+        return {'error': str(e)}
+    res = (j.get('results') or [{}])[0]
+    t = res.get('content') or ''
+    return {'codigo': res.get('status_code'), 'bytes': len(t), 'cuerpo': t[:5000]}
+
+
+def t_dx_probar():
+    r = _dx('https://ip.decodo.com', 'es')
+    return {'codigo': r.get('codigo'), 'muestra': (r.get('cuerpo') or r.get('error') or '')[:400]}
+
+
+def t_dx_fetch(url, geo='es', headless='html'):
+    if not url.startswith('http'):
+        return {'error': 'url invalida'}
+    return _dx(url, geo, headless)
+
+
+def t_dx_serp(q, motor='google', geo='es'):
+    if not q:
+        return {'error': 'falta consulta'}
+    base = 'https://www.google.com/search?q=' if motor == 'google' else 'https://www.bing.com/search?q='
+    r = _dx(base + urllib.parse.quote_plus(q), geo)
+    t = r.get('cuerpo') or ''
+    enl = re.findall('https?://[^"&<> ]+', t)
+    visto = []
+    for e in enl:
+        if 'google.' in e or 'bing.' in e or 'microsoft' in e or 'gstatic' in e:
+            continue
+        if e not in visto:
+            visto.append(e)
+    return {'codigo': r.get('codigo'), 'total': len(visto), 'urls': visto[:30], 'error': r.get('error')}
+
+
 HERRAMIENTAS = {
+    'dx_probar': t_dx_probar,
+    'dx_fetch': t_dx_fetch,
+    'dx_serp': t_dx_serp,
     'decodo_probar': t_decodo_probar,
     'decodo_fetch': t_decodo_fetch,
     'decodo_serp': t_decodo_serp,
@@ -5000,6 +5056,7 @@ def _f(nombre, desc, props, req):
 
 
 TOOLS = [
+    _f('dx_probar', 'Comprueba la clave de Decodo Web Data API.', {}, []),    _f('dx_fetch', 'Descarga una URL por la API de Decodo con anti-bot.', {'url':{'type':'string'},'geo':{'type':'string'},'headless':{'type':'string'}}, ['url']),    _f('dx_serp', 'Busca en Google o Bing por Decodo y devuelve URLs.', {'q':{'type':'string'},'motor':{'type':'string'},'geo':{'type':'string'}}, ['q']),
     _f('decodo_probar', 'Comprueba credenciales Decodo devolviendo la IP de salida.', {}, []),    _f('decodo_fetch', 'Descarga una URL por Decodo Site Unblocker con anti-bot y proxy residencial.', {'url':{'type':'string'},'geo':{'type':'string'},'sesion':{'type':'string'},'metodo':{'type':'string'},'cuerpo':{'type':'string'}}, ['url']),    _f('decodo_serp', 'Busca en Google o Bing por Decodo y devuelve URLs.', {'q':{'type':'string'},'motor':{'type':'string'},'geo':{'type':'string'}}, ['q']),
     _f('lr_saldo', 'Saldo y plan de LeakRadar.', {}, []),
     _f('lr_buscar', 'Busca correos filtrados en LeakRadar.', {'dominio': {'type': 'string'}, 'fuerza': {'type': 'string'}, 'desde': {'type': 'string'}, 'usuario': {'type': 'string'}, 'pagina': {'type': 'integer'}, 'tam': {'type': 'integer'}, 'auto': {'type': 'boolean'}}, []),
