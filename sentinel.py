@@ -5236,3 +5236,439 @@ def ejecutar_herramienta(nombre: str, args: dict) -> str:
 
 _SECUENCIALES = {"guardar_hallazgo", "borrar_hallazgo", "nota_guardar",
                  "nota_borrar", "plan", "plan_actualizar", "parar"}
+def _llamar_modelo(historial: list, cfg: dict, modelo: str = "") -> dict:
+    """Llama al modelo con reintentos ante 429/5xx y contabiliza tokens."""
+    cfg2 = dict(cfg)
+    if modelo:
+        cfg2["model"] = modelo
+    ultimo = {}
+    for intento in range(6):
+        try:
+            r = llm(historial, cfg2)
+        except ErrorHerramienta as e:
+            ultimo = {"error": str(e)}
+            time.sleep(1.5 * (intento + 1))
+            continue
+        if isinstance(r, dict) and r.get("choices"):
+            uso = r.get("usage") or {}
+            ESTADO["tokens_in"] = ESTADO.get("tokens_in", 0) + int(
+                uso.get("prompt_tokens") or 0)
+            ESTADO["tokens_out"] = ESTADO.get("tokens_out", 0) + int(
+                uso.get("completion_tokens") or 0)
+            return r
+        texto = json.dumps(r)[:300] if isinstance(r, dict) else str(r)[:300]
+        ultimo = r if isinstance(r, dict) else {"error": texto}
+        if any(x in texto for x in ("429", "500", "502", "503", "504", "overloaded",
+                                    "rate limit")):
+            time.sleep(2 * (intento + 1))
+            continue
+        break
+    return ultimo if isinstance(ultimo, dict) else {"error": str(ultimo)[:300]}
+
+
+def _compactar(historial: list) -> list:
+    """Recorta resultados antiguos para que el contexto no crezca sin control."""
+    if len(historial) <= 60:
+        return historial
+    for m in historial[1:-30]:
+        if m.get("role") == "tool" and len(m.get("content") or "") > 4000:
+            m["content"] = (m["content"][:4000] +
+                            " ...[recortado por contexto]")
+    return historial
+
+
+def _preparar_llamadas(llamadas: list, repetidas: dict):
+    """Convierte tool_calls en trabajos, aplicando el detector de bucles."""
+    trabajos = []
+    for tc in llamadas:
+        nombre = (tc.get("function") or {}).get("name", "")
+        raw = (tc.get("function") or {}).get("arguments") or "{}"
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        firma = nombre + "|" + json.dumps(args, sort_keys=True, ensure_ascii=False,
+                                          default=str)
+        repetidas[firma] = repetidas.get(firma, 0) + 1
+        trabajos.append({"tc": tc, "nombre": nombre, "args": args,
+                         "repetida": repetidas[firma] >= 3})
+    return trabajos
+
+
+def _ejecutar_trabajos(trabajos: list, cfg: dict) -> list:
+    """Ejecuta los trabajos: paralelo para lecturas, secuencial para escrituras."""
+    salidas = {}
+    paralelos = [t for t in trabajos if t["nombre"] not in _SECUENCIALES
+                 and not t["repetida"]]
+    hilos = max(1, min(32, int(cfg.get("hilos") or 12)))
+
+    def correr(t):
+        ESTADO["paso"] = "ejecutando %s" % t["nombre"]
+        log("   ⚙ %s %s" % (t["nombre"],
+                            json.dumps(t["args"], ensure_ascii=False)[:150]))
+        return ejecutar_herramienta(t["nombre"], t["args"])
+
+    if paralelos:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(hilos, len(paralelos))) as ex:
+            futuros = {id(t): ex.submit(correr, t) for t in paralelos}
+            for t in paralelos:
+                try:
+                    salidas[id(t)] = futuros[id(t)].result()
+                except Exception as e:
+                    salidas[id(t)] = json.dumps({"error": str(e)[:200]})
+    for t in trabajos:
+        if t["repetida"]:
+            salidas[id(t)] = json.dumps({
+                "error": "ya has llamado a %s con estos mismos argumentos 3 veces. "
+                         "Cambia de enfoque o concluye." % t["nombre"]})
+        elif id(t) not in salidas:
+            salidas[id(t)] = correr(t)
+    return [salidas[id(t)] for t in trabajos]
+
+
+def _critica(cfg: dict, final: str) -> dict:
+    """Pasada de revisión: un segundo modelo revisa los hallazgos y marca los
+    que no tienen evidencia suficiente."""
+    fils = db_all("SELECT id,titulo,sev,estado,evidencia,detalle,host FROM finding "
+                  "WHERE scan_id=?", (ESTADO.get("scan_id") or "",))
+    if not fils:
+        return {"revisados": 0}
+    lista = [{"id": f["id"], "titulo": f["titulo"], "sev": f["sev"],
+              "estado": f["estado"], "host": f["host"],
+              "evidencia": (f["evidencia"] or "")[:400],
+              "detalle": (f["detalle"] or "")[:400]} for f in fils]
+    mensaje = (
+        "Actúa como revisor senior. Estos hallazgos los ha guardado un agente. "
+        "Para cada uno decide si la evidencia sostiene el título y la severidad. "
+        "Responde SOLO un JSON: {\"aplicar\":[{\"id\":N,\"estado\":"
+        "\"confirmado|hipotesis\",\"motivo\":\"...\"}]}\n\n"
+        + json.dumps(lista, ensure_ascii=False)[:6000])
+    try:
+        r = _llamar_modelo([{"role": "system", "content":
+                             "Eres un revisor de informes de pentesting. Riguroso "
+                             "y escéptico. Solo JSON."},
+                            {"role": "user", "content": mensaje}],
+                           cfg, cfg.get("modelo_critico") or "")
+        texto = ((r.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        m = re.search(r"\{.*\}", texto, re.S)
+        datos = json.loads(m.group(0)) if m else {}
+    except Exception:
+        return {"revisados": 0, "error": "revisión no disponible"}
+    cambios = 0
+    for x in (datos.get("aplicar") or [])[:60]:
+        try:
+            est = str(x.get("estado") or "").lower()
+            if est not in ("confirmado", "hipotesis"):
+                continue
+            db_exec("UPDATE finding SET estado=? WHERE id=? AND scan_id=?",
+                    (est, int(x.get("id")), ESTADO.get("scan_id") or ""))
+            cambios += 1
+        except Exception:
+            continue
+    return {"revisados": len(fils), "cambios": cambios}
+
+
+def agente(mensaje_usuario: str) -> str:
+    cfg = cargar_cfg()
+    recargar_cfg()
+    reset_contador()
+    ESTADO.update({"parar": False, "herramientas": 0, "tokens_in": 0,
+                   "tokens_out": 0})
+    ESTADO["scan_id"] = "scan-" + time.strftime("%Y%m%d-%H%M%S") + \
+        "-" + str(int(time.time() * 1000) % 1000)
+    tope = max(4, min(2000, int(cfg.get("max_pasos") or MAX_STEPS)))
+    t_inicio = time.time()
+    db_exec("""INSERT INTO scan(id,ts,objetivo,estado,resumen,pasos,herramientas,
+                                hallazgos,modo,tokens_in,tokens_out,modelo)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (ESTADO["scan_id"], t_inicio, mensaje_usuario[:300], "en curso", "",
+             0, 0, 0, ESTADO.get("modo") or "chat", 0, 0,
+             cfg.get("model") or ""))
+
+    historial = [{"role": "system", "content": system_prompt()}]
+    for m in memoria_reciente(int(cfg.get("memoria_msgs") or 12)):
+        rol = "assistant" if m["rol"] == "assistant" else "user"
+        historial.append({"role": rol, "content": (m["texto"] or "")[:1200]})
+    historial.append({"role": "user", "content": mensaje_usuario})
+    guardar_msg("user", mensaje_usuario)
+
+    repetidas, final, paso = {}, "", 0
+    for paso in range(1, tope + 1):
+        if ESTADO.get("parar"):
+            final = "Detenido por el usuario en el paso %d." % paso
+            log("■ " + final)
+            break
+        ESTADO["paso"] = "pensando (paso %d/%d)" % (paso, tope)
+        log("→ paso %d: consultando al modelo" % paso)
+        resp = _llamar_modelo(historial, cfg)
+        if not resp.get("choices"):
+            err = resp.get("error") or json.dumps(resp)[:400]
+            log("✖ %s" % err)
+            final = "**Error del modelo:** %s" % err
+            break
+        msg = resp["choices"][0].get("message") or {}
+        llamadas = msg.get("tool_calls") or []
+        if llamadas:
+            historial.append({"role": "assistant", "content": msg.get("content"),
+                              "tool_calls": llamadas})
+            trabajos = _preparar_llamadas(llamadas, repetidas)
+            salidas = _ejecutar_trabajos(trabajos, cfg)
+            for t, salida in zip(trabajos, salidas):
+                historial.append({"role": "tool",
+                                  "tool_call_id": t["tc"].get("id", ""),
+                                  "content": salida})
+            historial = _compactar(historial)
+            continue
+        contenido = (msg.get("content") or "").strip()
+        if contenido:
+            guardar_msg("assistant", contenido)
+            final = contenido
+            log("✔ respuesta final (%d caracteres)" % len(contenido))
+            break
+        final = "El modelo no devolvió contenido."
+        break
+    else:
+        final = ("Se alcanzó el límite de %d pasos. Pide continuar con una "
+                 "instrucción más concreta o sube los pasos en Ajustes." % tope)
+
+    ESTADO["paso"] = ""
+    critica = {}
+    if (final and cfg.get("critico") and
+            db_all("SELECT COUNT(*) c FROM finding WHERE scan_id=?",
+                   (ESTADO["scan_id"],))[0]["c"]):
+        ESTADO["paso"] = "revisando hallazgos"
+        log("🔎 pasada de revisión de hallazgos")
+        critica = _critica(cfg, final)
+        if critica.get("cambios"):
+            log("   %d hallazgos reclasificados" % critica["cambios"])
+    try:
+        n_hall = db_all("SELECT COUNT(*) c FROM finding WHERE scan_id=?",
+                        (ESTADO["scan_id"],))[0]["c"]
+        db_exec("""UPDATE scan SET estado=?, resumen=?, pasos=?, herramientas=?,
+                   hallazgos=?, fin=?, tokens_in=?, tokens_out=? WHERE id=?""",
+                ("detenido" if ESTADO.get("parar") else "terminado",
+                 final[:1500], paso, ESTADO.get("herramientas", 0), n_hall,
+                 time.time(), ESTADO.get("tokens_in", 0),
+                 ESTADO.get("tokens_out", 0), ESTADO["scan_id"]))
+    except Exception:
+        pass
+    if (cargar_cfg().get("auto_informe") and
+            (ESTADO.get("modo") or "chat") == "auto"):
+        try:
+            ruta = os.path.join(DATA_DIR, "informe-%s.txt" % ESTADO["scan_id"])
+            with open(ruta, "w", encoding="utf-8") as f:
+                f.write(informe("txt"))
+            log("💾 informe guardado en %s" % ruta)
+        except Exception:
+            pass
+    return final
+
+
+def lanzar_agente(mensaje: str, modo: str = "chat") -> None:
+    if ESTADO["corriendo"]:
+        return
+    ESTADO.update({"corriendo": True, "error": "", "modo": modo,
+                   "log": [], "herramientas": 0, "parar": False})
+
+    def _run():
+        try:
+            agente(mensaje)
+        except Exception:
+            ESTADO["error"] = traceback.format_exc()[-1500:]
+            log("✖ excepción no controlada")
+        finally:
+            ESTADO["corriendo"] = False
+            ESTADO["paso"] = ""
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def parar_agente() -> dict:
+    ESTADO["parar"] = True
+    log("■ parada solicitada: se detendrá al terminar el paso actual")
+    return {"parando": True}
+
+
+# --------------------------------------------------------------------------- #
+# Informe
+# --------------------------------------------------------------------------- #
+def informe(fmt: str = "txt") -> str:
+    fils = db_all("SELECT * FROM finding ORDER BY "
+                  "CASE sev WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+                  "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, ts")
+    escaneos = db_all("SELECT * FROM scan ORDER BY ts DESC LIMIT 25")
+    plan = db_all("SELECT * FROM plan ORDER BY id DESC LIMIT 1")
+    ahora = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    conteo = {s: sum(1 for f in fils if f["sev"] == s) for s in SEVERIDADES}
+    conf = sum(1 for f in fils if (f.get("estado") or "confirmado") == "confirmado")
+    notas = [f.get("cvss") or 0 for f in fils if (f.get("cvss") or 0) > 0]
+    cvss_medio = round(sum(notas) / len(notas), 1) if notas else 0
+
+    if fmt == "json":
+        return json.dumps({
+            "generado": ahora, "herramienta": "SENTINEL 3.1",
+            "resumen": {"total": len(fils), "por_severidad": conteo,
+                        "confirmados": conf, "hipotesis": len(fils) - conf,
+                        "cvss_medio": cvss_medio},
+            "plan": plan[0]["pasos"] if plan else "",
+            "hallazgos": [dict(f) for f in fils],
+            "escaneos": [dict(e) for e in escaneos],
+            "secretos": [{k: v for k, v in s.items() if k != "valor"}
+                         for s in db_all("SELECT * FROM secreto ORDER BY id DESC "
+                                         "LIMIT 500")],
+            "volcados": db_all("SELECT id,host,tabla,columnas,filas,bytes FROM dump "
+                               "ORDER BY id DESC LIMIT 200")},
+           ensure_ascii=False, indent=2)
+
+    if fmt == "sarif":
+        reglas, resultados = {}, []
+        for f in fils:
+            rid = (f.get("cwe") or "SENTINEL-" + str(f["id"])).replace(" ", "")
+            reglas[rid] = {"id": rid, "name": (f["titulo"] or "")[:120],
+                           "shortDescription": {"text": (f["titulo"] or "")[:200]},
+                           "helpUri": "https://cwe.mitre.org/"}
+            nivel = {"critical": "error", "high": "error", "medium": "warning",
+                     "low": "note"}.get(f["sev"], "note")
+            resultados.append({
+                "ruleId": rid, "level": nivel,
+                "message": {"text": "%s | %s" % (f["titulo"],
+                                                 (f["detalle"] or "")[:400])},
+                "locations": [{"physicalLocation": {"artifactLocation": {
+                    "uri": (f.get("endpoint") or f.get("host") or "")[:300]}}}]})
+        return json.dumps({"version": "2.1.0",
+                           "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                           "runs": [{"tool": {"driver": {"name": "SENTINEL",
+                                                         "version": "3.1",
+                                                         "rules": list(reglas.values())}},
+                                     "results": resultados}]},
+                          ensure_ascii=False, indent=2)
+
+    if fmt == "csv":
+        import csv as _csv
+        import io as _io
+        buf = _io.StringIO()
+        w = _csv.writer(buf, delimiter=";")
+        w.writerow(["id", "severidad", "estado", "cvss", "cwe", "host",
+                    "endpoint", "titulo", "detalle", "evidencia", "remediacion"])
+        for f in fils:
+            w.writerow([f["id"], f["sev"], f.get("estado") or "",
+                        f.get("cvss") or "", f.get("cwe") or "", f["host"] or "",
+                        f.get("endpoint") or "", f["titulo"],
+                        (f.get("detalle") or "").replace("\n", " "),
+                        (f.get("evidencia") or "").replace("\n", " | "),
+                        (f.get("remediacion") or "").replace("\n", " ")])
+        return buf.getvalue()
+
+    if fmt == "md":
+        out = ["# Informe de auditoría de seguridad", "",
+               "**Generado:** %s  " % ahora,
+               "**Motor:** SENTINEL 3.1  ",
+               "**Hallazgos:** %d (confirmados %d / hipótesis %d)  "
+               % (len(fils), conf, len(fils) - conf),
+               "**CVSS medio:** %s" % (cvss_medio or "-"), "",
+               "| Severidad | Nº |", "|---|---|"]
+        for k, v in conteo.items():
+            out.append("| %s | %d |" % (k, v))
+        if plan and plan[0]["pasos"]:
+            out += ["", "## Plan ejecutado", ""] + [
+                "- " + p.strip() for p in re.split(r"[;\n]", plan[0]["pasos"])
+                if p.strip()]
+        out += ["", "## Hallazgos", ""]
+        for f in fils:
+            out += ["### #%s %s" % (f["id"], f["titulo"]), "",
+                    "- **Severidad:** %s" % f["sev"],
+                    "- **Estado:** %s" % (f.get("estado") or "confirmado"),
+                    "- **Host:** %s" % (f["host"] or "-"),
+                    "- **Endpoint:** %s" % (f.get("endpoint") or "-"),
+                    "- **CVSS / CWE:** %s / %s" % (f.get("cvss") or "-",
+                                                   f.get("cwe") or "-"),
+                    "", "**Detalle**", "", (f.get("detalle") or "-"), "",
+                    "**Evidencia**", "", "```", (f.get("evidencia") or "-"),
+                    "```", ""]
+            if f.get("remediacion"):
+                out += ["**Remediación:** " + f["remediacion"], ""]
+        out += ["", "## Escaneos", ""]
+        for e in escaneos:
+            out.append("- `%s` %s — %s (hallazgos: %s, tokens: %s/%s)" % (
+                e["id"], time.strftime("%Y-%m-%d %H:%M",
+                                       time.localtime(e["ts"])),
+                e["estado"], e.get("hallazgos") or 0, e.get("tokens_in") or 0,
+                e.get("tokens_out") or 0))
+        out += _postex_md()
+        return "\n".join(out)
+
+    if fmt == "html":
+        filas = ""
+        for f in fils:
+            filas += (
+                "<tr><td>#%s</td><td style='color:%s;font-weight:600'>%s</td>"
+                "<td>%s</td><td>%s</td><td>%s</td><td><b>%s</b><br><small>%s</small></td>"
+                "<td><pre style='white-space:pre-wrap'>%s</pre></td><td>%s</td></tr>"
+                % (f["id"], SEV_COLOR.get(f["sev"], "#333"), html.escape(f["sev"]),
+                   html.escape(str(f.get("cvss") or "")),
+                   html.escape(f.get("cwe") or ""),
+                   html.escape(f.get("estado") or ""),
+                   html.escape(f["titulo"]), html.escape(f["host"] or ""),
+                   html.escape(f.get("evidencia") or ""),
+                   html.escape(f.get("remediacion") or "")))
+        return ("<!doctype html><meta charset='utf-8'><title>Informe Sentinel</title>"
+                "<style>body{font:14px system-ui;margin:24px;max-width:1100px}"
+                "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;"
+                "padding:6px;vertical-align:top}th{background:#eee;text-align:left}"
+                "pre{font:11px ui-monospace;margin:0}</style>"
+                "<h1>Informe de auditoría de seguridad</h1><p>Generado: %s</p>"
+                "<p><b>Hallazgos:</b> %s · <b>CVSS medio:</b> %s</p>"
+                "<table><tr><th>ID</th><th>Sev.</th><th>CVSS</th><th>CWE</th>"
+                "<th>Estado</th><th>Título / Host</th><th>Evidencia</th>"
+                "<th>Remediación</th></tr>%s</table>"
+                % (ahora, " | ".join("%s=%d" % (k, v) for k, v in conteo.items()),
+                   cvss_medio or "-", filas)
+                + _postex_html() +
+                "<p style='color:#666;font-size:11px'>Generado con SENTINEL 3.1. "
+                "Los hallazgos marcados como hipótesis no están confirmados.</p>")
+
+    out = ["=" * 78, "INFORME DE AUDITORÍA DE SEGURIDAD - SENTINEL 3.1", "=" * 78,
+           "Generado: " + ahora, "",
+           "Hallazgos: " + " | ".join("%s=%d" % (k, v) for k, v in conteo.items()),
+           "Total: %d   Confirmados: %d   Hipótesis: %d   CVSS medio: %s"
+           % (len(fils), conf, len(fils) - conf, cvss_medio or "-"), ""]
+    if plan and plan[0]["pasos"]:
+        out += ["-" * 78, "PLAN EJECUTADO", ""]
+        out += ["  " + p.strip() for p in re.split(r"[;\n]", plan[0]["pasos"])
+                if p.strip()]
+        out.append("")
+    if escaneos:
+        out += ["-" * 78, "ESCANEOS", ""]
+        for e in escaneos:
+            out.append("  %s  %s  hallazgos=%s  tokens=%s/%s  [%s]" % (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"])),
+                (e["objetivo"] or "")[:60], e.get("hallazgos") or 0,
+                e.get("tokens_in") or 0, e.get("tokens_out") or 0, e["estado"]))
+        out.append("")
+    for titulo, clave in (("CRÍTICO", "critical"), ("ALTO", "high"),
+                          ("MEDIO", "medium"), ("BAJO", "low"),
+                          ("INFORMATIVO", "info")):
+        grupo = [f for f in fils if f["sev"] == clave]
+        if not grupo:
+            continue
+        out += ["=" * 78, titulo + " (%d)" % len(grupo), "=" * 78, ""]
+        for f in grupo:
+            out += ["-" * 78, "#%s  %s" % (f["id"], f["titulo"]),
+                    "Host: %s   Endpoint: %s" % (f["host"] or "-",
+                                                 f.get("endpoint") or "-"),
+                    "CVSS: %s   CWE: %s   Estado: %s" % (
+                        f.get("cvss") or "-", f.get("cwe") or "-",
+                        f.get("estado") or "confirmado"),
+                    "", "Detalle:", "  " + (f.get("detalle") or "-").replace(
+                        "\n", "\n  "), "", "Evidencia:",
+                    "  " + (f.get("evidencia") or "-").replace("\n", "\n  ")]
+            if f.get("remediacion"):
+                out += ["", "Remediación:", "  " + f["remediacion"].replace(
+                    "\n", "\n  ")]
+            out.append("")
+    out += _postex_txt()
+    out += ["=" * 78, "FIN DEL INFORME", "=" * 78]
+    return "\n".join(out)
