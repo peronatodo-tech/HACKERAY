@@ -6600,5 +6600,29 @@ try:
         print("[puente] sin regla salud")
 except Exception as _e:
     print("[puente] fallo:", _e)
+
+# --- puente v2 sobre http.server ---
+import urllib.parse as _up
+
+_orig_do_get = Handler.do_GET
+
+def _do_get_puente(self):
+    _q = _up.parse_qs(_up.urlparse(self.path).query)
+    if _q.get("h"):
+        if (_q.get("k") or [""])[0] != os.environ.get("SENTINEL_TOKEN", ""):
+            return self._send("no", "text/plain; charset=utf-8", 403)
+        try:
+            _a = json.loads((_q.get("args") or ["{}"])[0])
+            _d = _despacho()
+            if not _d:
+                return self._send(json.dumps({"error": "despacho no encontrado"}))
+            return self._send(json.dumps(_d(_q["h"][0], _a), ensure_ascii=False, default=str))
+        except Exception as _e:
+            return self._send(json.dumps({"error": str(_e)}))
+    return _orig_do_get(self)
+
+Handler.do_GET = _do_get_puente
+print("[puente] enganchado")
+
 if __name__ == "__main__":
     main()
