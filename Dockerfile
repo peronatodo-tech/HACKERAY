@@ -12,13 +12,39 @@ ENV PYTHONUNBUFFERED=1 \
     SENTINEL_ALCANCE_ESTRICTO=0 \
     PORT=8000
 
+# --------------------- 1) Debian: base y escáneres de distro -----------------
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl wget unzip tar perl procps git openssl \
         dnsutils netcat-openbsd ruby ruby-dev build-essential \
         libnet-ssleay-perl libio-socket-ssl-perl liblwp-protocol-https-perl \
-        nmap masscan sqlmap whatweb gobuster hydra john seclists \
+        nmap masscan sqlmap whatweb gobuster hydra john \
     && rm -rf /var/lib/apt/lists/*
 
+# --------------- 2) SecLists: solo las listas que usa el código -------------
+# `seclists` no existe en Debian bookworm (es paquete de Kali), así que se baja
+# de GitHub con clon parcial: solo Discovery/Web-Content y Common-Credentials.
+RUN mkdir -p /usr/share/seclists && \
+    git clone --depth 1 --filter=blob:none --sparse \
+        https://github.com/danielmiessler/SecLists /tmp/seclists || true
+RUN cd /tmp/seclists 2>/dev/null && \
+    git sparse-checkout set Discovery/Web-Content Passwords/Common-Credentials && \
+    cp -r Discovery Passwords /usr/share/seclists/ && rm -rf /tmp/seclists || true
+
+# ------------------ 3) Respaldo si el clon no ha funcionado -----------------
+RUN set -eux; D=/usr/share/seclists/Discovery/Web-Content; \
+    P=/usr/share/seclists/Passwords/Common-Credentials; \
+    mkdir -p "$D" "$P"; \
+    [ -s "$D/common.txt" ] || printf '%s\n' admin login api robots.txt \
+      sitemap.xml .env .git/config backup.zip phpinfo.php server-status \
+      wp-admin uploads config.json .htpasswd .git/HEAD > "$D/common.txt"; \
+    [ -s "$D/raft-medium-words.txt" ] || cp "$D/common.txt" "$D/raft-medium-words.txt"; \
+    [ -s "$D/raft-small-words.txt" ] || cp "$D/common.txt" "$D/raft-small-words.txt"; \
+    [ -s "$D/directory-list-2.3-small.txt" ] || cp "$D/common.txt" \
+      "$D/directory-list-2.3-small.txt"; \
+    [ -s "$P/10k-most-common.txt" ] || printf '%s\n' admin password 123456 \
+      admin123 root toor qwerty letmein password1 12345678 > "$P/10k-most-common.txt"
+
+# ------------------------- 4) nikto (no está en Debian) ---------------------
 ARG NIKTO_V=2.6.1
 RUN set -eux; \
     curl -fsSL -o /tmp/nikto.tar.gz \
@@ -31,6 +57,7 @@ RUN set -eux; \
     rm -f /tmp/nikto.tar.gz; \
     nikto -Version | head -1
 
+# ------------- 5) ProjectDiscovery: nuclei, subfinder, httpx, katana ---------
 ARG TARGETARCH=amd64
 ARG NUCLEI_V=3.11.1
 ARG SUBFINDER_V=2.17.0
@@ -57,10 +84,14 @@ RUN set -eux; cd /tmp; G=https://github.com; \
     chmod +x /usr/local/bin/*; \
     rm -f *.zip *.tgz
 
+# ------------------ 6) dirsearch, arjun, commix y wafw00f (pip) -------------
 RUN pip install --no-cache-dir dirsearch arjun commix wafw00f \
     && dirsearch --version
+
+# ------------------------------- 7) wpscan ----------------------------------
 RUN gem install --no-document wpscan
 
+# ------------------- 8) dalfox, gospider y feroxbuster (Go) -----------------
 ARG DALFOX_V=2.9.2
 ARG GOSPIDER_V=1.1.6
 ARG FEROX_V=2.11.0
@@ -74,8 +105,10 @@ RUN set -eux; cd /tmp; G=https://github.com; \
     chmod +x /usr/local/bin/dalfox /usr/local/bin/gospider /usr/local/bin/feroxbuster; \
     rm -f *.tgz *.zip
 
+# -------------- 9) plantillas de nuclei ya descargadas en la imagen ---------
 RUN nuclei -update-templates -silent || true
 
+# --------------------------------- 10) La app -------------------------------
 WORKDIR /app
 COPY sentinel.py /app/sentinel.py
 RUN mkdir -p /data /data/dumps
