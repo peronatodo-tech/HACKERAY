@@ -5520,6 +5520,16 @@ PROTOCOLO DE AUTONOMIA Y ALTERNATIVAS (obligatorio)
 - Cierra siempre con informe: superficie, vectores probados, hallazgos con evidencia, remediacion y descartes.
 - Nunca respondas no puedo: si algo falla, di por que y continua con el siguiente vector.
 
+CONTINUIDAD Y ANTI-FALLO
+- Guarda estado tras cada paso en /data/estado_scan.json: objetivo, fase, vector, ultimo resultado y siguiente accion.
+- Si /data/estado_scan.json existe al empezar, leelo y continua desde ahi en vez de reiniciar.
+- Watchdog: 3 pasos seguidos sin progreso en el mismo vector obligan a cambiar de vector y anotar el motivo.
+- Si el modelo falla, reintenta a los 5, 15 y 30 segundos; si sigue fallando, cierra con informe parcial.
+- Nunca termines sin informe: si se agotan pasos, cuota o tiempo, escribe informe parcial con lo obtenido, lo probado y lo pendiente.
+- Nunca dejes un hallazgo sin guardar antes de cambiar de fase.
+- Antes de cada accion destructiva o larga, comprueba que el estado esta guardado.
+- Si una herramienta devuelve HTML, 429 o 5xx, no la des por rota: cambia de transporte y reintenta.
+
         """
 
         % (dominios, estricto, cfg.get("presupuesto"), cfg.get("max_pasos"),
