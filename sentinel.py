@@ -6230,6 +6230,17 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
 </nav>
 
 <script>
+<script>
+const _rjViejo = Response.prototype.json;
+Response.prototype.json = async function () {
+  const txt = await this.clone().text();
+  try { return JSON.parse(txt); }
+  catch (e) {
+    const limpio = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
+    return { ok: false, error: 'Respuesta no JSON (HTTP ' + this.status + '): ' + limpio, raw: txt.slice(0, 400) };
+  }
+};
+</script>
 var ocupado=false, ultimoId=0, sevFiltro='', tabActual='chat';
 var COLOR={critical:'#b62324',high:'#d1491f',medium:'#b8860b',low:'#3b7dd8',info:'#6b7280'};
 
@@ -6942,6 +6953,41 @@ def _do_get_puente(self):
 
 Handler.do_GET = _do_get_puente
 print("[puente] enganchado")
+
+
+# --- guardas anti-HTML en /api ---
+_send_orig = Handler._send
+def _send_seguro(self, code, body, *a, **kw):
+    try:
+        ruta = getattr(self, "path", "") or ""
+        if ruta.startswith("/api/"):
+            if isinstance(body, (bytes, bytearray)):
+                body = bytes(body).decode("utf-8", "replace")
+            if isinstance(body, str):
+                t = body.lstrip()[:15].lower()
+                if t.startswith("<"):
+                    body = json.dumps({"ok": False, "error": "respuesta no JSON del servidor", "raw": body[:600]})
+                    if not code or code < 400:
+                        code = 500
+        return _send_orig(self, code, body, *a, **kw)
+    except Exception as e:
+        try:
+            return _send_orig(self, 500, json.dumps({"ok": False, "error": "fallo al enviar: " + str(e)[:200]}))
+        except Exception:
+            pass
+Handler._send = _send_seguro
+
+_post_orig = Handler.do_POST
+def _post_seguro(self):
+    try:
+        return _post_orig(self)
+    except Exception as e:
+        try:
+            self._send(500, json.dumps({"ok": False, "error": "excepcion no capturada: " + str(e)[:300]}))
+        except Exception:
+            pass
+Handler.do_POST = _post_seguro
+# --- fin guardas ---
 
 if __name__ == "__main__":
     main()
