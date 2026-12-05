@@ -5550,6 +5550,13 @@ NUCLEO DE EXTENSION (obligatorio, en /data/nucleo.py)
 - Comparar dos respuestas (IDOR/booleana): nucleo.diff_get(url1,url2) y decidir con dif_len y iguales.
 - Informe final ademas en PDF con hash: nucleo.pdf_informe('titulo',resumen_en_texto).
 - Sesion con curl -c /data/cookies_dom.txt -b. Nunca releer si la cookie vive.
+COLA MULTI-OBJETIVO (/data/cola_worker.py)
+- Para encolar un objetivo sin ocupar el chat: python3 /data/cola_worker.py se ejecuta en segundo plano permanente; encolar con:
+  python3 -c "import sys;sys.path.insert(0,'/data');from cola_worker import encolar;print(encolar('dominio','ORDEN COMPLETA'))"
+- Consultar cola: python3 -c "import sys;sys.path.insert(0,'/data');from cola_worker import listar;[print(x) for x in listar()]"
+- El worker procesa un objetivo cada vez y guarda resultado en /data/resultados_cola.jsonl. Prioriza informes en PDF al cerrar cada scan.
+- Estrategia multi-front: encola hasta 5 objetivos distintos y consultala cada pocas horas; si alguno lleva hecho, recoge resultados y repete.
+
 
 
 
