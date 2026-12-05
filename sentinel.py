@@ -6229,7 +6229,7 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
   <button onclick="tab('cfg',this)">Ajustes</button>
 </nav>
 
-<script>
+
 <script>
 (function () {
   var viejo = Response.prototype.json;
@@ -6245,7 +6245,7 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
   };
 })();
 </script>
-
+<script>
 var ocupado=false, ultimoId=0, sevFiltro='', tabActual='chat';
 var COLOR={critical:'#b62324',high:'#d1491f',medium:'#b8860b',low:'#3b7dd8',info:'#6b7280'};
 
