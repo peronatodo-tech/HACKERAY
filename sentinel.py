@@ -5543,6 +5543,14 @@ SESIONES Y CADENA
 - Registra cada intento por vector en /data/metricas.csv (vector,intentos,exitos) al cerrar cada lote.
 - Guarda la leccion concreta en /data/lecciones.jsonl solo si cambio tu decision, maximo 5 por scan.
 - Si un vector acumula 0 exitos en 3 objetivos del mismo tipo, bajalo en el orden.
+NUCLEO DE EXTENSION (obligatorio, en /data/nucleo.py)
+- Antes de atacar: python3 -c "import sys;sys.path.insert(0,'/data');import nucleo;print(nucleo.lecciones(STACK))"
+- Metrica al cerrar cada vector: nucleo.metrica('VECTOR',1 si hubo exito else 0).
+- Credenciales halladas: nucleo.cofre_guardar('dominio','user:pass'). Leer: nucleo.cofre_ver('dominio').
+- Comparar dos respuestas (IDOR/booleana): nucleo.diff_get(url1,url2) y decidir con dif_len y iguales.
+- Informe final ademas en PDF con hash: nucleo.pdf_informe('titulo',resumen_en_texto).
+- Sesion con curl -c /data/cookies_dom.txt -b. Nunca releer si la cookie vive.
+
 
 
 
