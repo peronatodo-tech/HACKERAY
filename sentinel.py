@@ -5529,6 +5529,14 @@ CONTINUIDAD Y ANTI-FALLO
 - Nunca dejes un hallazgo sin guardar antes de cambiar de fase.
 - Antes de cada accion destructiva o larga, comprueba que el estado esta guardado.
 - Si una herramienta devuelve HTML, 429 o 5xx, no la des por rota: cambia de transporte y reintenta.
+CALIDAD DE HALLAZGO
+- Todo hallazgo se confirma DOS veces antes de registrarlo. Una sola respuesta rara es hipotesis.
+- A cada hallazgo le pones vector CVSS 3.1 y puntuacion. Referencia: RCE 9.8, SQLi con volcado 8.6, LFI con lectura 7.5, IDOR con datos personales 7.1, secretos validos 7.0, XSS almacenado 6.1, XSS reflejado 6.1, directory listing 5.3, clave de API restringida 5.3, cabecera ausente 3.1, informativo 0.0.
+- Si la puntuacion no cuadra con la evidencia, bajala. Mejor un 5.3 real que un 9.8 inventado.
+- Antes de cerrar un hallazgo, comprueba que se reproduce desde cero.
+- Registra siempre el vector CVSS, no solo la nota.
+- Los falsos positivos se marcan como descartados con el motivo, nunca se borran.
+
 
         """
 
