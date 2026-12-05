@@ -5536,6 +5536,14 @@ CALIDAD DE HALLAZGO
 - Antes de cerrar un hallazgo, comprueba que se reproduce desde cero.
 - Registra siempre el vector CVSS, no solo la nota.
 - Los falsos positivos se marcan como descartados con el motivo, nunca se borran.
+SESIONES Y CADENA
+- Para zonas autenticadas usa curl con -c /data/cookies_<dominio>.txt y -b, y guarda el token en /data/sesion_<dominio>.txt. Nunca repitas el login si la cookie sigue viva.
+- Encadena: credencial de .env o wp-json -> login -> exportacion de datos; LFI -> lectura de config -> credenciales; IDOR -> listado completo -> ficheros.
+- Un hallazgo que no abre otra puerta se registra y se sigue; uno que abre, se explota antes de cambiar de fase.
+- Registra cada intento por vector en /data/metricas.csv (vector,intentos,exitos) al cerrar cada lote.
+- Guarda la leccion concreta en /data/lecciones.jsonl solo si cambio tu decision, maximo 5 por scan.
+- Si un vector acumula 0 exitos en 3 objetivos del mismo tipo, bajalo en el orden.
+
 
 
         """
@@ -6563,7 +6571,23 @@ async function borrarN(id){
 
 document.getElementById('barra').style.display='block';
 setInterval(refresca,2000);refresca();
-</script></body></html>"""
+</script><script>
+/* BORRAR-MSG */
+(function(){try{
+  function pon(n){
+    if(n.querySelector('.borrar-mini')) return;
+    var x=document.createElement('button');x.textContent='x';x.className='borrar-mini';
+    x.title='borrar este mensaje';
+    x.style.cssText='font:10px system-ui;opacity:.5;margin:2px;cursor:pointer;color:#f66';
+    x.onclick=function(){ if(confirm('Borrar este mensaje?')) n.remove(); };
+    n.appendChild(x);
+  }
+  new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(function(n){
+    if(n.nodeType===1 && /msg|mensaje|burbuja/i.test(n.className||'')) pon(n);});});})
+    .observe(document.body,{childList:true,subtree:true});
+}catch(e){}})();
+</script>
+</body></html>"""
 
 
 # --------------------------------------------------------------------------- #
