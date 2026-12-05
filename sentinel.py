@@ -6231,16 +6231,21 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
 
 <script>
 <script>
-const _rjViejo = Response.prototype.json;
-Response.prototype.json = async function () {
-  const txt = await this.clone().text();
-  try { return JSON.parse(txt); }
-  catch (e) {
-    const limpio = txt.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
-    return { ok: false, error: 'Respuesta no JSON (HTTP ' + this.status + '): ' + limpio, raw: txt.slice(0, 400) };
-  }
-};
+(function () {
+  var viejo = Response.prototype.json;
+  Response.prototype.json = function () {
+    var self = this;
+    return this.clone().text().then(function (t) {
+      try { return JSON.parse(t); }
+      catch (e) {
+        var limpio = t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+        return { ok: false, error: 'HTTP ' + self.status + ': ' + limpio, raw: t.slice(0, 400) };
+      }
+    });
+  };
+})();
 </script>
+
 var ocupado=false, ultimoId=0, sevFiltro='', tabActual='chat';
 var COLOR={critical:'#b62324',high:'#d1491f',medium:'#b8860b',low:'#3b7dd8',info:'#6b7280'};
 
@@ -6955,21 +6960,32 @@ Handler.do_GET = _do_get_puente
 print("[puente] enganchado")
 
 
-# --- guardas anti-HTML en /api ---
+# --- guarda anti-HTML en /api (transparente a la firma) ---
 _send_orig = Handler._send
-def _send_seguro(self, code, body, *a, **kw):
+def _send_seguro(self, *a, **kw):
+    ruta = getattr(self, "path", "") or ""
+    if ruta.startswith("/api/"):
+        def _env(v):
+            if isinstance(v, (bytes, bytearray)):
+                v = bytes(v).decode("utf-8", "replace")
+            if isinstance(v, str) and v.lstrip()[:1] not in ("{", "["):
+                return json.dumps({"ok": False, "error": "respuesta no JSON del servidor", "raw": v[:600]})
+            return v
+        a = list(a)
+        for i, v in enumerate(a):
+            nv = _env(v)
+            if nv is not v:
+                a[i] = nv
+                if isinstance(a[0], int) and a[0] < 400:
+                    a[0] = 500
+        for k, v in list(kw.items()):
+            nv = _env(v)
+            if nv is not v and isinstance(kw.get("code"), int) and kw["code"] < 400:
+                kw["code"] = 500
+            kw[k] = nv
+        a = tuple(a)
     try:
-        ruta = getattr(self, "path", "") or ""
-        if ruta.startswith("/api/"):
-            if isinstance(body, (bytes, bytearray)):
-                body = bytes(body).decode("utf-8", "replace")
-            if isinstance(body, str):
-                t = body.lstrip()[:15].lower()
-                if t.startswith("<"):
-                    body = json.dumps({"ok": False, "error": "respuesta no JSON del servidor", "raw": body[:600]})
-                    if not code or code < 400:
-                        code = 500
-        return _send_orig(self, code, body, *a, **kw)
+        return _send_orig(self, *a, **kw)
     except Exception as e:
         try:
             return _send_orig(self, 500, json.dumps({"ok": False, "error": "fallo al enviar: " + str(e)[:200]}))
@@ -6987,7 +7003,7 @@ def _post_seguro(self):
         except Exception:
             pass
 Handler.do_POST = _post_seguro
-# --- fin guardas ---
+# --- fin guarda ---
 
 if __name__ == "__main__":
     main()
