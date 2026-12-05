@@ -4915,7 +4915,29 @@ def t_dx_serp(q, motor='google', geo='es'):
     return {'codigo': r.get('codigo'), 'total': len(visto), 'urls': visto[:30], 'error': r.get('error')}
 
 
+def t_dx_search(q, geo='ES', pagina=1):
+    k = _dxk()
+    if not k:
+        return {'error': 'falta /data/decodo_api.txt'}
+    if not q:
+        return {'error': 'falta consulta'}
+    c = json.dumps({'query': q, 'geo': geo, 'locale': 'es', 'page': int(pagina or 1)}).encode()
+    h = {'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json', 'Accept': 'application/json'}
+    r = urllib.request.Request('https://data.decodo.com/v1/search', data=c, headers=h, method='POST')
+    try:
+        with urllib.request.urlopen(r, timeout=120, context=_CTX) as x:
+            j = json.loads(x.read().decode('utf-8', 'replace') or '{}')
+    except urllib.error.HTTPError as e:
+        return {'codigo': e.code, 'cuerpo': (e.read(10000) or b'').decode('utf-8', 'replace')[:600]}
+    except Exception as e:
+        return {'error': str(e)}
+    org = j.get('organic') or []
+    return {'estado': j.get('status'), 'total': len(org),
+            'res': [{'t': o.get('title'), 'u': o.get('link'), 'd': (o.get('description') or '')[:160]} for o in org]}
+
+
 HERRAMIENTAS = {
+    'dx_search': t_dx_search,
     'dx_probar': t_dx_probar,
     'dx_fetch': t_dx_fetch,
     'dx_serp': t_dx_serp,
@@ -5056,6 +5078,7 @@ def _f(nombre, desc, props, req):
 
 
 TOOLS = [
+    _f('dx_search', 'Busca en Google por Decodo y devuelve resultados organicos.', {'q':{'type':'string'},'geo':{'type':'string'},'pagina':{'type':'integer'}}, ['q']),
     _f('dx_probar', 'Comprueba la clave de Decodo Web Data API.', {}, []),    _f('dx_fetch', 'Descarga una URL por la API de Decodo con anti-bot.', {'url':{'type':'string'},'geo':{'type':'string'},'headless':{'type':'string'}}, ['url']),    _f('dx_serp', 'Busca en Google o Bing por Decodo y devuelve URLs.', {'q':{'type':'string'},'motor':{'type':'string'},'geo':{'type':'string'}}, ['q']),
     _f('decodo_probar', 'Comprueba credenciales Decodo devolviendo la IP de salida.', {}, []),    _f('decodo_fetch', 'Descarga una URL por Decodo Site Unblocker con anti-bot y proxy residencial.', {'url':{'type':'string'},'geo':{'type':'string'},'sesion':{'type':'string'},'metodo':{'type':'string'},'cuerpo':{'type':'string'}}, ['url']),    _f('decodo_serp', 'Busca en Google o Bing por Decodo y devuelve URLs.', {'q':{'type':'string'},'motor':{'type':'string'},'geo':{'type':'string'}}, ['q']),
     _f('lr_saldo', 'Saldo y plan de LeakRadar.', {}, []),
