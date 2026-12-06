@@ -146,14 +146,7 @@ CFG_DEFECTO = {
     "auto_informe": True,
     "critico": True,          # pasada de revisión de hallazgos
     "motor_externo": True,    # usar nmap/nuclei/ffuf... si están instalados
-    "hilos": 16,              # llamadas de herramientas en paralelo
-    "budget_sesion_usd": 2.00,   # techo de gasto por sesión (USD)
-    "router_auto": True,         # router por reglas, sin aprobación humana
-    "cache_llm": True,           # caché de respuestas (TTL 24 h)
-    "modelo_peon": "qwen3-4b",
-    "modelo_revisor": "glm-5-3-flash-uncensored",
-    "modelo_director": "deepseek-v4-1-flash-uncensored",
-    "modelo_pesado": "qwen3-235b",
+    "hilos": 12,              # llamadas de herramientas en paralelo
 }
 
 
@@ -180,17 +173,10 @@ def cargar_cfg() -> dict:
         if os.environ.get(clave) is not None:
             c[destino] = os.environ[clave].strip().lower() not in ("0", "", "false", "no")
     for clave, destino in (("SENTINEL_MAX_PASOS", "max_pasos"),
-                           ("SENTINEL_PRESUPUESTO", "presupuesto")):
+                           ("SENTINEL_PRESUPUESTO", "presupuesto"),
+                           ("SENTINEL_HILOS", "hilos")):
         if os.environ.get(clave, "").strip().isdigit():
             c[destino] = int(os.environ[clave])
-    # hilos: el valor del almacén (config.json) prevalece; el env solo rellena
-    if "hilos" not in c and os.environ.get("SENTINEL_HILOS", "").strip().isdigit():
-        c["hilos"] = int(os.environ["SENTINEL_HILOS"])
-    if os.environ.get("SENTINEL_BUDGET_USD", "").strip():
-        try:
-            c["budget_sesion_usd"] = float(os.environ["SENTINEL_BUDGET_USD"])
-        except ValueError:
-            pass
     if os.environ.get("SENTINEL_RETARDO"):
         try:
             c["retardo"] = float(os.environ["SENTINEL_RETARDO"])
@@ -258,9 +244,6 @@ def db() -> sqlite3.Connection:
                     ts REAL NOT NULL, scan_id TEXT, host TEXT, ruta TEXT,
                     clave TEXT, valor TEXT, valor_masc TEXT, categoria TEXT);
             """)
-            _CONN.execute("""CREATE TABLE IF NOT EXISTS cache_llm(
-                    k TEXT PRIMARY KEY, modelo TEXT, rol TEXT, output TEXT,
-                    ts REAL, tokens_in INTEGER, tokens_out INTEGER, coste REAL)""")
             cols = {r[1] for r in _CONN.execute("PRAGMA table_info(finding)")}
             for col, tipo in (("cvss", "REAL"), ("cwe", "TEXT"), ("estado", "TEXT"),
                               ("endpoint", "TEXT"), ("metodo", "TEXT"),
@@ -324,13 +307,6 @@ def t_plan(pasos: str) -> dict:
                                                  if p.strip()])}
 
 
-def t_analisis_profundo(motivo: str = "") -> dict:
-    """Marca la tarea como analisis_profundo: habilita el escalado al pesado."""
-    marcar_profunda()
-    return {"analisis_profundo": True, "motivo": motivo or "marcado por el agente",
-            "escalado": _ROUTER["escalado"]}
-
-
 def t_plan_actualizar(estado: str) -> dict:
     """Marca el plan como completado o ajustado (estado: activo/completado)."""
     db_exec("UPDATE plan SET estado=? WHERE scan_id=?",
@@ -351,254 +327,6 @@ _CONTADOR = {"n": 0}
 def recargar_cfg() -> None:
     global _CFG_RUNTIME
     _CFG_RUNTIME = cargar_cfg()
-
-
-# --------------------------------------------------------------------------- #
-# ROUTER MULTI-MODELO: jerarquía, coste y gobernanza por presupuesto
-# --------------------------------------------------------------------------- #
-# Precios en USD por millón de tokens (in / out). El director es una tarifa
-# editable: ajústala en Ajustes si tu proveedor cobra distinto.
-MODELOS = {
-    "peon":     {"modelo": "qwen3-4b", "in": 0.05, "out": 0.15,
-                 "temp": 0.0, "max_tokens": 50},
-    "revisor":  {"modelo": "glm-5-3-flash-uncensored", "in": 0.20, "out": 0.90,
-                 "temp": 0.0, "max_tokens": 200},
-    "director": {"modelo": "deepseek-v4-1-flash-uncensored", "in": 0.33, "out": 1.32,
-                 "temp": 0.2, "max_tokens": 2000},
-    "pesado":   {"modelo": "qwen3-235b", "in": 0.90, "out": 4.50,
-                 "temp": 0.2, "max_tokens": 4000},
-}
-ORDEN = ["peon", "revisor", "director", "pesado"]
-
-_ROUTER = {
-    "rol": "director", "escalado": False, "motivo": "",
-    "sin_avance": 0, "firma": "", "revisor_insiste": 0, "profunda": False,
-    "repetido": 0,
-    "gasto": 0.0, "llamadas": 0, "cache_hits": 0, "por_rol": {},
-    "historial": [], "cola": [],
-}
-_LOCK_ROUTER = threading.Lock()
-
-
-def router_reset() -> None:
-    with _LOCK_ROUTER:
-        _ROUTER.update({"rol": "director", "escalado": False, "motivo": "",
-                        "sin_avance": 0, "firma": "", "revisor_insiste": 0,
-                        "profunda": False, "repetido": 0, "gasto": 0.0, "llamadas": 0,
-                        "cache_hits": 0, "por_rol": {}, "historial": [],
-                        "cola": []})
-
-
-def _router_log(t: str) -> None:
-    log(t)
-    with _LOCK_ROUTER:
-        _ROUTER["historial"] = (_ROUTER["historial"] + [t])[-40:]
-
-
-def gasto_usd() -> float:
-    return round(_ROUTER["gasto"], 6)
-
-
-def modo_presupuesto(cfg: dict = None) -> str:
-    """libre (<70%), economia (70-95%), seco (>95%)."""
-    cfg = cfg or _CFG_RUNTIME
-    try:
-        techo = float(cfg.get("budget_sesion_usd") or 2.0)
-    except Exception:
-        techo = 2.0
-    if techo <= 0:
-        return "seco"
-    pct = _ROUTER["gasto"] / techo
-    if pct > 0.95:
-        return "seco"
-    if pct >= 0.70:
-        return "economia"
-    return "libre"
-
-
-_RE_PEON = re.compile(r"\b(clasific\w*|extrae|extraer|parsea\w*|resum\w*|muta\w*|"
-                      r"ordena|cuenta|lista|formatea|traduce|renombra|filtra|"
-                      r"normaliza|valida|compara)\b", re.I)
-_RE_DIR = re.compile(r"\b(plan\w*|razona\w*|dise\w*|c[oó]digo|script|estrategia|"
-                     r"decide|decidir|analiza\w*|explica\w*|por qu[eé]|eval[uú]a|"
-                     r"prioriza|redacta|informe)\b", re.I)
-
-
-def clasificar_tarea(texto: str) -> str:
-    """mecanica | revision | decision. Sin coincidencia -> decision."""
-    t = (texto or "")[:4000]
-    if re.search(r"\b(revisa|revisi[oó]n|control de calidad|verifica la calidad|"
-                 r"audita el informe)\b", t, re.I):
-        return "revision"
-    # un verbo mecánico al principio manda aunque el texto nombre "informe"
-    if _RE_PEON.match(t.strip()):
-        return "mecanica"
-    if _RE_PEON.search(t) and not _RE_DIR.search(t):
-        return "mecanica"
-    return "decision"
-
-
-def resolver_rol(tarea: str, cfg: dict = None) -> str:
-    cfg = cfg or _CFG_RUNTIME
-    modo = modo_presupuesto(cfg)
-    if modo == "seco":
-        return "peon"
-    if _ROUTER["escalado"]:
-        return "pesado"
-    if modo == "economia":
-        return {"mecanica": "peon", "revision": "revisor"}.get(tarea, "director")
-    if tarea == "revision":
-        return "revisor"
-    if tarea == "mecanica":
-        return "peon"
-    return "director"
-
-
-def _coste(rol: str, tin: int, tout: int) -> float:
-    p = MODELOS.get(rol) or MODELOS["director"]
-    return (tin / 1_000_000.0) * p["in"] + (tout / 1_000_000.0) * p["out"]
-
-
-def _sumar_gasto(rol: str, tin: int, tout: int) -> float:
-    c = _coste(rol, tin, tout)
-    with _LOCK_ROUTER:
-        _ROUTER["gasto"] += c
-        _ROUTER["llamadas"] += 1
-        _ROUTER["por_rol"][rol] = _ROUTER["por_rol"].get(rol, 0) + 1
-    return c
-
-
-def escalar(motivo: str) -> None:
-    if _ROUTER["escalado"]:
-        return
-    with _LOCK_ROUTER:
-        _ROUTER["escalado"] = True
-        _ROUTER["motivo"] = motivo
-        _ROUTER["rol"] = "pesado"
-    _router_log("ESCADO A PESADO por %s" % motivo)
-
-
-def bajar() -> None:
-    if not _ROUTER["escalado"]:
-        return
-    with _LOCK_ROUTER:
-        _ROUTER["escalado"] = False
-        _ROUTER["motivo"] = ""
-        _ROUTER["rol"] = "director"
-        _ROUTER["sin_avance"] = 0
-        _ROUTER["repetido"] = 0
-        _ROUTER["revisor_insiste"] = 0
-    _router_log("auto-bajada a DIRECTOR (atasco resuelto)")
-
-
-def evaluar_escalado() -> None:
-    """Escala si se cumplen 2+ condiciones. Autónomo, sin preguntar."""
-    if _ROUTER["escalado"]:
-        return
-    cond = []
-    if _ROUTER["sin_avance"] >= 3:
-        cond.append("atasco de %d pasos sin avance" % _ROUTER["sin_avance"])
-    if _ROUTER["profunda"]:
-        cond.append("tarea marcada analisis_profundo")
-    if _ROUTER["revisor_insiste"] >= 2:
-        cond.append("el revisor pide más contexto por 2ª vez")
-    if _ROUTER["repetido"] >= 3:
-        cond.append("mismo comando %d veces" % _ROUTER["repetido"])
-    if len(cond) >= 2:
-        escalar(" + ".join(cond))
-
-
-def marcar_profunda() -> None:
-    with _LOCK_ROUTER:
-        _ROUTER["profunda"] = True
-
-
-def anotar_firma(firma: str) -> bool:
-    """Devuelve True si hubo avance (firma distinta a la anterior)."""
-    with _LOCK_ROUTER:
-        avance = firma != _ROUTER["firma"]
-        _ROUTER["firma"] = firma
-        if avance:
-            _ROUTER["sin_avance"] = 0
-            _ROUTER["repetido"] = 0
-        else:
-            _ROUTER["sin_avance"] += 1
-            _ROUTER["repetido"] += 1
-        return avance
-
-
-def revisor_opina(texto: str) -> None:
-    t = (texto or "").lower()
-    if any(x in t for x in ("necesita m[aá]s contexto", "falta contexto",
-                            "m[aá]s contexto del que veo", "insuficiente contexto")):
-        with _LOCK_ROUTER:
-            _ROUTER["revisor_insiste"] += 1
-    else:
-        with _LOCK_ROUTER:
-            _ROUTER["revisor_insiste"] = 0
-
-
-# ------------------------------- caché ------------------------------------- #
-def _cache_key(mensajes: list, modelo: str, temp: float) -> str:
-    import hashlib
-    blob = json.dumps({"m": mensajes, "mo": modelo, "t": temp},
-                      sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
-
-
-def cache_get(k: str, ttl: int = 86400):
-    if not _CFG_RUNTIME.get("cache_llm", True):
-        return None
-    try:
-        f = db_all("SELECT output, ts, rol FROM cache_llm WHERE k=?", (k,))
-    except Exception:
-        return None
-    if not f:
-        return None
-    if time.time() - float(f[0]["ts"] or 0) > ttl:
-        return None
-    with _LOCK_ROUTER:
-        _ROUTER["cache_hits"] += 1
-    try:
-        return json.loads(f[0]["output"])
-    except Exception:
-        return None
-
-
-def cache_put(k: str, modelo: str, rol: str, salida: dict, tin: int, tout: int,
-              coste: float) -> None:
-    try:
-        db_exec("INSERT OR REPLACE INTO cache_llm(k,modelo,rol,output,ts,tokens_in,"
-                "tokens_out,coste) VALUES(?,?,?,?,?,?,?,?)",
-                (k, modelo, rol, json.dumps(salida, ensure_ascii=False, default=str),
-                 time.time(), tin, tout, coste))
-    except Exception:
-        pass
-
-
-def cache_flush() -> dict:
-    try:
-        n = db_all("SELECT COUNT(*) c FROM cache_llm")[0]["c"]
-        db_exec("DELETE FROM cache_llm")
-        return {"ok": True, "borradas": n}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-def router_estado() -> dict:
-    cfg = _CFG_RUNTIME
-    try:
-        techo = float(cfg.get("budget_sesion_usd") or 2.0)
-    except Exception:
-        techo = 2.0
-    return {"rol": _ROUTER["rol"], "escalado": _ROUTER["escalado"],
-            "motivo": _ROUTER["motivo"], "sin_avance": _ROUTER["sin_avance"],
-            "revisor_insiste": _ROUTER["revisor_insiste"],
-            "profunda": _ROUTER["profunda"], "gasto": gasto_usd(),
-            "techo": techo, "pct": round(100 * _ROUTER["gasto"] / techo, 2) if techo else 100,
-            "modo": modo_presupuesto(cfg), "llamadas": _ROUTER["llamadas"],
-            "cache_hits": _ROUTER["cache_hits"], "por_rol": dict(_ROUTER["por_rol"]),
-            "historial": _ROUTER["historial"][-12:], "cola": list(_ROUTER["cola"])}
 
 
 def dominios_alcance() -> list:
@@ -5305,7 +5033,6 @@ HERRAMIENTAS = {
     "borrar_hallazgo": t_borrar_hallazgo,
     "plan": t_plan,
     "plan_actualizar": t_plan_actualizar,
-    "analisis_profundo": t_analisis_profundo,
     "binarios": t_binarios,
     "nmap": t_nmap,
     "nuclei": t_nuclei,
@@ -5564,9 +5291,6 @@ TOOLS = [
        {"id": {"type": "integer"}}, ["id"]),
     _f("plan", "Registra el plan de trabajo antes de ejecutar (pasos separados "
        "por ; o saltos de línea).", {"pasos": {"type": "string"}}, ["pasos"]),
-    _f("analisis_profundo", "Marca la tarea como análisis profundo (apk, cripto, "
-       "forense de tráfico): habilita el escalado automático al modelo pesado.",
-       {"motivo": {"type": "string"}}, []),
     _f("plan_actualizar", "Marca el plan como activo o completado.",
        {"estado": {"type": "string"}}, ["estado"]),
     _f("binarios", "Lista los escáneres externos instalados (nmap, nuclei, ffuf...).",
@@ -5656,8 +5380,7 @@ TOOLS = [
 # --------------------------------------------------------------------------- #
 # Cliente del modelo (compatible OpenAI)
 # --------------------------------------------------------------------------- #
-def llm(mensajes: list, cfg: dict, tools: bool = True,
-        max_tokens: int = 0, temp: float = None) -> dict:
+def llm(mensajes: list, cfg: dict, tools: bool = True) -> dict:
     if not cfg.get("api_key"):
         raise ErrorHerramienta("Falta la API key. Configúrala en Configuración.")
     url = (cfg.get("base_url") or "").rstrip("/")
@@ -5667,10 +5390,7 @@ def llm(mensajes: list, cfg: dict, tools: bool = True,
         endpoint = url + "/chat/completions"
     cuerpo = {"model": cfg.get("model") or "gpt-4o-mini",
               "messages": mensajes,
-              "temperature": float(cfg.get("temperatura") if temp is None
-                                   else temp)}
-    if max_tokens:
-        cuerpo["max_tokens"] = int(max_tokens)
+              "temperature": float(cfg.get("temperatura") or 0.2)}
     if tools:
         cuerpo["tools"] = TOOLS
         cuerpo["tool_choice"] = "auto"
@@ -5718,12 +5438,7 @@ def system_prompt() -> str:
         "- 'auditoria_web' hace 12 comprobaciones de un sitio en una sola llamada: "
         "úsala como primer golpe y luego profundiza en lo que dé señales.\n"
         "- 'lote' lanza varias herramientas sobre varios objetivos en paralelo.\n"
-        "- Usa 'calc' para cuentas, hashes y conversiones.\n"
-        "- ROUTER: cada llamada va a un modelo distinto según la tarea (peón "
-        "para clasificar/extraer, director para razonar, revisor para control "
-        "de calidad). Si la tarea es análisis profundo (apk, cripto, forense "
-        "de tráfico) llama a 'analisis_profundo' al empezar: habilita el "
-        "escalado automático al modelo pesado.\n\n"
+        "- Usa 'calc' para cuentas, hashes y conversiones.\n\n"
         "METODOLOGÍA:\n"
         "1. Plan y reconocimiento: whois, dns_completo, subdominios, subdominios_"
         "bruta, subfinder, amass, email_seguridad, hosting, wayback, buscar_web, "
@@ -5806,13 +5521,6 @@ PROTOCOLO DE AUTONOMIA Y ALTERNATIVAS (obligatorio)
 - Nunca respondas no puedo: si algo falla, di por que y continua con el siguiente vector.
 
 CONTINUIDAD Y ANTI-FALLO
-POLITICA DE GASTO DE PROXIES
-- Datacenter SIEMPRE primero. Barato y con 50 GB.
-- Solo si datacenter da 403, 429 o bloqueo, pasa a mobile.
-- Residencial e ISP solo para sesiones que deban mantenerse o bloqueo regional. Nunca para descargas masivas ni barridos.
-- Nunca dos barridos a la vez sobre el mismo objetivo.
-- Vector sin hallazgo en 15 minutos: matar y cambiar.
-
 - Guarda estado tras cada paso en /data/estado_scan.json: objetivo, fase, vector, ultimo resultado y siguiente accion.
 - Si /data/estado_scan.json existe al empezar, leelo y continua desde ahi en vez de reiniciar.
 - Watchdog: 3 pasos seguidos sin progreso en el mismo vector obligan a cambiar de vector y anotar el motivo.
@@ -5904,102 +5612,9 @@ def ejecutar_herramienta(nombre: str, args: dict) -> str:
 
 
 _SECUENCIALES = {"guardar_hallazgo", "borrar_hallazgo", "nota_guardar",
-                 "nota_borrar", "plan", "plan_actualizar", "parar",
-                 "analisis_profundo"}
-def _llamar_modelo(historial: list, cfg: dict, modelo: str = "",
-                   rol: str = "", tools: bool = True) -> dict:
-    """Llama al modelo resolviendo el rol por el router, con caché y fail-safe.
-
-    rol vacío = el router decide. Si el modelo falla, baja un escalón y
-    reintenta una vez; si ninguno responde, la tarea queda en cola.
-    """
-    if not rol:
-        ultimo_msg = ""
-        for m in reversed(historial):
-            if m.get("role") == "user":
-                ultimo_msg = m.get("content") or ""
-                break
-        rol = resolver_rol(clasificar_tarea(ultimo_msg), cfg)
-    if modelo:
-        # modelo forzado: se deduce el rol por nombre
-        for k, v in MODELOS.items():
-            if v["modelo"] == modelo:
-                rol = k
-                break
-    perfil = MODELOS.get(rol) or MODELOS["director"]
-    # el panel puede sobrescribir el id de cada rol
-    modelo = modelo or _CFG_RUNTIME.get("modelo_" + rol) or perfil["modelo"]
-    cfg2 = dict(cfg)
-    cfg2["model"] = modelo
-    temp = perfil["temp"]
-    tope_tk = perfil["max_tokens"]
-
-    k = _cache_key(historial, modelo, temp)
-    guardado = cache_get(k)
-    if guardado:
-        log("   ⚡ caché HIT (%s, 0 coste)" % rol)
-        return guardado
-
-    ultimo = {}
-    if rol in ORDEN:
-        escalones = [rol] + [r for r in ORDEN[:ORDEN.index(rol)][::-1]]
-        if rol == "peon":
-            escalones.append("director")   # el peón siempre tiene red debajo
-    else:
-        escalones = [rol]
-    for escalon in escalones[:3]:
-        perfil = MODELOS.get(escalon) or MODELOS["director"]
-        cfg2["model"] = (_CFG_RUNTIME.get("modelo_" + escalon)
-                         or perfil["modelo"])
-        for intento in range(3):
-            try:
-                r = llm(historial, cfg2, tools=tools,
-                        max_tokens=perfil["max_tokens"], temp=perfil["temp"])
-            except ErrorHerramienta as e:
-                ultimo = {"error": str(e)}
-                time.sleep(1.0 * (intento + 1))
-                continue
-            if isinstance(r, dict) and r.get("choices"):
-                uso = r.get("usage") or {}
-                tin = int(uso.get("prompt_tokens") or 0)
-                tout = int(uso.get("completion_tokens") or 0)
-                ESTADO["tokens_in"] = ESTADO.get("tokens_in", 0) + tin
-                ESTADO["tokens_out"] = ESTADO.get("tokens_out", 0) + tout
-                coste = _sumar_gasto(escalon, tin, tout)
-                cache_put(k, perfil["modelo"], escalon, r, tin, tout, coste)
-                if escalon != rol:
-                    log("   ↳ respondió %s (fail-safe desde %s)" % (escalon, rol))
-                # los modelos de razonamiento dejan content vacío y vuelcan
-                # todo en reasoning_content: se aprovecha en vez de perderlo
-                msg0 = (r.get("choices") or [{}])[0].get("message") or {}
-                if not (msg0.get("content") or "").strip() and \
-                        (msg0.get("reasoning_content") or "").strip():
-                    msg0["content"] = msg0["reasoning_content"].strip()
-                    msg0["_desde_razonamiento"] = True
-                # REGLA DE ORO: el peón no puede dejarlo en blanco
-                vacio = not (msg0.get("content") or "").strip()
-                # los tool_calls viven en message, no en la raíz
-                if vacio and escalon == "peon" and not msg0.get("tool_calls"):
-                    log("   ↳ peón en blanco (UNKNOWN): escalo a director")
-                    escalones = ["director"]
-                    break
-                return r
-            texto = json.dumps(r)[:300] if isinstance(r, dict) else str(r)[:300]
-            ultimo = r if isinstance(r, dict) else {"error": texto}
-            if any(x in texto for x in ("429", "500", "502", "503", "504",
-                                        "overloaded", "rate limit")):
-                time.sleep(1.5 * (intento + 1))
-                continue
-            break
-        log("   ⚠ %s no respondió, bajo un escalón" % escalon)
-    with _LOCK_ROUTER:
-        _ROUTER["cola"].append({"ts": time.time(), "rol": rol,
-                                "error": str(ultimo)[:200]})
-    return ultimo if isinstance(ultimo, dict) else {"error": str(ultimo)[:300]}
-
-
-def _llamar_modelo_viejo(historial: list, cfg: dict, modelo: str = "") -> dict:
-    """(respaldo) sin router."""
+                 "nota_borrar", "plan", "plan_actualizar", "parar"}
+def _llamar_modelo(historial: list, cfg: dict, modelo: str = "") -> dict:
+    """Llama al modelo con reintentos ante 429/5xx y contabiliza tokens."""
     cfg2 = dict(cfg)
     if modelo:
         cfg2["model"] = modelo
@@ -6064,7 +5679,7 @@ def _ejecutar_trabajos(trabajos: list, cfg: dict) -> list:
     salidas = {}
     paralelos = [t for t in trabajos if t["nombre"] not in _SECUENCIALES
                  and not t["repetida"]]
-    hilos = max(1, min(64, int(cfg.get("hilos") or 16)))
+    hilos = max(1, min(32, int(cfg.get("hilos") or 12)))
 
     def correr(t):
         ESTADO["paso"] = "ejecutando %s" % t["nombre"]
@@ -6113,7 +5728,7 @@ def _critica(cfg: dict, final: str) -> dict:
                              "Eres un revisor de informes de pentesting. Riguroso "
                              "y escéptico. Solo JSON."},
                             {"role": "user", "content": mensaje}],
-                           cfg, rol="revisor", tools=False)
+                           cfg, cfg.get("modelo_critico") or "")
         texto = ((r.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         m = re.search(r"\{.*\}", texto, re.S)
         datos = json.loads(m.group(0)) if m else {}
@@ -6133,39 +5748,12 @@ def _critica(cfg: dict, final: str) -> dict:
     return {"revisados": len(fils), "cambios": cambios}
 
 
-def _revision_calidad(historial: list, cfg: dict, paso: int) -> None:
-    """El revisor mira los últimos pasos y opina. Barato y acotado."""
-    cola = [m for m in historial[-14:] if m.get("role") in ("assistant", "tool")]
-    extracto = "\n".join((m.get("content") or "")[:400] for m in cola)[-3000:]
-    try:
-        r = _llamar_modelo(
-            [{"role": "system", "content":
-              "Eres revisor de calidad de un agente de pentesting. En <=60 "
-              "palabras: ¿hay avance real o atasco? ¿falta contexto? Empieza "
-              "por AVANCE o ATASCO."},
-             {"role": "user", "content": "Paso %d. Últimos resultados:\n%s"
-              % (paso, extracto)}],
-            cfg, rol="revisor", tools=False)
-        texto = ((r.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        if texto:
-            revisor_opina(texto)
-            log("   🔎 revisor: %s" % texto.strip()[:120].replace("\n", " "))
-    except Exception:
-        pass
-
-
 def agente(mensaje_usuario: str) -> str:
     cfg = cargar_cfg()
     recargar_cfg()
     reset_contador()
     ESTADO.update({"parar": False, "herramientas": 0, "tokens_in": 0,
                    "tokens_out": 0})
-    router_reset()
-    if re.search(r"\b(apk|cripto|forense|blockchain|semilla|keystore|trafico)\b",
-                 mensaje_usuario, re.I):
-        marcar_profunda()
-    _router_log("router: modo %s, techo %.2f USD" %
-                (modo_presupuesto(cfg), float(cfg.get("budget_sesion_usd") or 2.0)))
     ESTADO["scan_id"] = "scan-" + time.strftime("%Y%m%d-%H%M%S") + \
         "-" + str(int(time.time() * 1000) % 1000)
     tope = max(4, min(2000, int(cfg.get("max_pasos") or MAX_STEPS)))
@@ -6191,18 +5779,7 @@ def agente(mensaje_usuario: str) -> str:
             log("■ " + final)
             break
         ESTADO["paso"] = "pensando (paso %d/%d)" % (paso, tope)
-        modo = modo_presupuesto(cfg)
-        if modo == "seco":
-            log("💸 presupuesto >95%%: solo PEON y scripts ya escritos")
-        # revisión de calidad: cada 20 pasos (10 en economía)
-        cada = 10 if modo == "economia" else 20
-        if paso > 1 and paso % cada == 0 and modo != "seco":
-            _revision_calidad(historial, cfg, paso)
-        evaluar_escalado()
-        _ult = next((m.get("content") or "" for m in reversed(historial)
-                     if m.get("role") == "user"), "")
-        _ROUTER["rol"] = resolver_rol(clasificar_tarea(_ult), cfg)
-        log("→ paso %d: consultando al modelo (%s)" % (paso, _ROUTER["rol"]))
+        log("→ paso %d: consultando al modelo" % paso)
         resp = _llamar_modelo(historial, cfg)
         if not resp.get("choices"):
             err = resp.get("error") or json.dumps(resp)[:400]
@@ -6214,12 +5791,6 @@ def agente(mensaje_usuario: str) -> str:
         if llamadas:
             historial.append({"role": "assistant", "content": msg.get("content"),
                               "tool_calls": llamadas})
-            firma = "|".join(sorted(
-                ((tc.get("function") or {}).get("name", "") + ":" +
-                 ((tc.get("function") or {}).get("arguments") or ""))
-                for tc in llamadas))
-            if anotar_firma(firma) and _ROUTER["escalado"]:
-                bajar()
             trabajos = _preparar_llamadas(llamadas, repetidas)
             salidas = _ejecutar_trabajos(trabajos, cfg)
             for t, salida in zip(trabajos, salidas):
@@ -6241,14 +5812,6 @@ def agente(mensaje_usuario: str) -> str:
                  "instrucción más concreta o sube los pasos en Ajustes." % tope)
 
     ESTADO["paso"] = ""
-    if modo_presupuesto(cfg) == "seco" or _ROUTER["gasto"] > 0:
-        final += ("\n\n**Gasto de la sesión:** %.4f USD de %.2f (%.1f%%) · "
-                  "llamadas %d · caché %d · por rol %s"
-                  % (_ROUTER["gasto"], float(cfg.get("budget_sesion_usd") or 2.0),
-                     100 * _ROUTER["gasto"] / max(0.0001, float(
-                         cfg.get("budget_sesion_usd") or 2.0)),
-                     _ROUTER["llamadas"], _ROUTER["cache_hits"],
-                     json.dumps(_ROUTER["por_rol"])))
     critica = {}
     if (final and cfg.get("critico") and
             db_all("SELECT COUNT(*) c FROM finding WHERE scan_id=?",
@@ -6569,7 +6132,6 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
   <span class="dot" id="dot"></span>
   <h1>Sentinel&nbsp;3.1</h1>
   <span class="wrap"><span class="tag" id="st">listo</span></span>
-  <span class="tag" id="gasto" title="Gasto de la sesión / techo">$0.0000 / $2.00</span>
   <button class="mini rojo" id="bparar" onclick="parar()" style="display:none">Parar</button>
 </header>
 
@@ -6671,23 +6233,12 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
     <div style="flex:1"><label>Pasos</label><input id="max_pasos" type="number" min="4" max="2000"></div>
   </div>
   <div style="display:flex;gap:8px">
-    <div style="flex:1"><label>Presupuesto (peticiones)</label><input id="presupuesto" type="number" min="20" max="2000000"></div>
+    <div style="flex:1"><label>Presupuesto</label><input id="presupuesto" type="number" min="20" max="2000000"></div>
     <div style="flex:1"><label>Retardo (s)</label><input id="retardo" type="number" step="0.1" min="0" max="10"></div>
   </div>
   <div style="display:flex;gap:8px">
-    <div style="flex:1"><label>Hilos (1-64)</label><input id="hilos" type="number" min="1" max="64"></div>
+    <div style="flex:1"><label>Hilos</label><input id="hilos" type="number" min="1" max="32"></div>
     <div style="flex:1"><label>Idioma</label><input id="idioma" placeholder="es"></div>
-  </div>
-  <label>Presupuesto de sesión en USD (router)</label>
-  <input id="budget_sesion_usd" type="number" step="0.01" min="0" max="500">
-  <div class="hint">70% = modo economía (sin pesado). 95% = solo peón. Visible en el footer.</div>
-  <div style="display:flex;gap:8px">
-    <div style="flex:1"><label>Modelo peón</label><input id="modelo_peon" placeholder="qwen3-4b"></div>
-    <div style="flex:1"><label>Modelo revisor</label><input id="modelo_revisor" placeholder="glm-5-3-flash-uncensored"></div>
-  </div>
-  <div style="display:flex;gap:8px">
-    <div style="flex:1"><label>Modelo director</label><input id="modelo_director" placeholder="deepseek-v4-1-flash-uncensored"></div>
-    <div style="flex:1"><label>Modelo pesado</label><input id="modelo_pesado" placeholder="qwen3-235b"></div>
   </div>
   <label style="display:flex;gap:8px;align-items:center;margin-top:14px">
     <input type="checkbox" id="permitir_todo" style="width:20px;height:20px">
@@ -6708,14 +6259,6 @@ summary{cursor:pointer;font-size:12px;color:#58a6ff}
   <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
     <input type="checkbox" id="motor_externo" style="width:20px;height:20px">
     <span>Usar escáneres externos instalados (nmap, nuclei, ffuf...)</span>
-  </label>
-  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
-    <input type="checkbox" id="router_auto" style="width:20px;height:20px">
-    <span>Router automático de modelos por reglas (sin aprobación)</span>
-  </label>
-  <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
-    <input type="checkbox" id="cache_llm" style="width:20px;height:20px">
-    <span>Caché de respuestas del modelo (TTL 24 h, 0 coste al repetir)</span>
   </label>
   <button class="acc" onclick="guardarCfg()">Guardar configuración</button>
 
@@ -6869,16 +6412,6 @@ async function refresca(){
     document.getElementById('i-pet').textContent=j.peticiones||0;
     document.getElementById('i-api').textContent=j.api||0;
     document.getElementById('i-est').textContent=j.alcance_estricto?'SÍ':'no';
-    var rt=j.router||{};
-    var g=document.getElementById('gasto');
-    if(g){
-      g.textContent='$'+(rt.gasto||0).toFixed(4)+' / $'+(rt.techo||2).toFixed(2)+
-        ' · '+(rt.modo||'libre').toUpperCase()+' · '+(rt.rol||'-');
-      g.style.background=(rt.modo==='seco')?'#b62324':(rt.modo==='economia')?'#b8860b':'#1f6feb';
-      g.style.color='#fff';
-      g.title='ESCADO: '+(rt.motivo||'no')+' · llamadas '+(rt.llamadas||0)+
-        ' · caché '+(rt.cache_hits||0);
-    }
     var alc=(j.alcance||[]);
     document.getElementById('i-alc').textContent=alc.length?alc.join(', '):'sin definir';
     if(j.plan&&j.plan.pasos){
@@ -6991,13 +6524,11 @@ async function verDump(t){
 async function cargarCfg(){
   var j=await (await fetch('/api/config')).json();
   ['base_url','api_key','model','modelo_critico','temperatura','alcance','idioma',
-   'max_pasos','presupuesto','retardo','hilos','budget_sesion_usd',
-   'modelo_peon','modelo_revisor','modelo_director','modelo_pesado'].forEach(function(k){
+   'max_pasos','presupuesto','retardo','hilos'].forEach(function(k){
     var el=document.getElementById(k);
     if(el)el.value=(j[k]===undefined||j[k]===null)?'':j[k];
   });
-  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo',
-   'router_auto','cache_llm'].forEach(function(k){
+  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo'].forEach(function(k){
     var el=document.getElementById(k); if(el)el.checked=!!j[k];
   });
   var t=await (await fetch('/api/version')).json();
@@ -7009,18 +6540,15 @@ async function cargarCfg(){
 
 async function guardarCfg(){
   var o={};
-  ['base_url','api_key','model','modelo_critico','alcance','idioma',
-   'modelo_peon','modelo_revisor','modelo_director','modelo_pesado'].forEach(function(k){
+  ['base_url','api_key','model','modelo_critico','alcance','idioma'].forEach(function(k){
     o[k]=document.getElementById(k).value;
   });
-  o.budget_sesion_usd=parseFloat(document.getElementById('budget_sesion_usd').value)||2;
   o.temperatura=parseFloat(document.getElementById('temperatura').value)||0.2;
   o.max_pasos=parseInt(document.getElementById('max_pasos').value)||400;
   o.presupuesto=parseInt(document.getElementById('presupuesto').value)||200000;
   o.retardo=parseFloat(document.getElementById('retardo').value)||0;
   o.hilos=parseInt(document.getElementById('hilos').value)||12;
-  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo',
-   'router_auto','cache_llm'].forEach(function(k){
+  ['permitir_todo','alcance_estricto','auto_informe','critico','motor_externo'].forEach(function(k){
     o[k]=document.getElementById(k).checked;
   });
   var r=await fetch('/api/config',{method:'POST',
@@ -7178,8 +6706,7 @@ class Handler(BaseHTTPRequestHandler):
                 "hallazgos": db_all("SELECT COUNT(*) c FROM finding")[0]["c"],
                 "notas": db_all("SELECT COUNT(*) c FROM nota")[0]["c"],
                 "plan": (db_all("SELECT pasos,estado FROM plan ORDER BY id DESC "
-                                "LIMIT 1") or [{}])[0],
-                "router": router_estado()})
+                                "LIMIT 1") or [{}])[0]})
         if ruta == "/api/conv":
             limite = int((q.get("limite") or ["40"])[0])
             limite = max(5, min(300, limite))
@@ -7268,8 +6795,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "mensaje vacío"}, 400)
             if not cargar_cfg().get("api_key"):
                 return self._json({"error": "Configura la API key en Ajustes."}, 400)
-            if msg.strip().upper() == "CACHE:FLUSH":
-                return self._json(cache_flush())
             if ESTADO["corriendo"]:
                 return self._json({"error": "el agente ya está trabajando"}, 409)
             lanzar_agente(msg, "chat")
@@ -7323,15 +6848,6 @@ class Handler(BaseHTTPRequestHandler):
                         c[k] = float(d[k])
                     except Exception:
                         pass
-            for k in ("modelo_peon", "modelo_revisor", "modelo_director",
-                      "modelo_pesado"):
-                if k in d:
-                    c[k] = str(d[k])
-            if "budget_sesion_usd" in d:
-                try:
-                    c["budget_sesion_usd"] = max(0.0, float(d["budget_sesion_usd"]))
-                except Exception:
-                    pass
             for k in ("max_pasos", "presupuesto", "memoria_msgs", "hilos"):
                 if k in d:
                     try:
@@ -7339,7 +6855,7 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             for k in ("permitir_todo", "alcance_estricto", "auto_informe",
-                      "critico", "motor_externo", "router_auto", "cache_llm"):
+                      "critico", "motor_externo"):
                 if k in d:
                     c[k] = bool(d[k])
             guardar_cfg(c)
