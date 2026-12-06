@@ -5521,6 +5521,13 @@ PROTOCOLO DE AUTONOMIA Y ALTERNATIVAS (obligatorio)
 - Nunca respondas no puedo: si algo falla, di por que y continua con el siguiente vector.
 
 CONTINUIDAD Y ANTI-FALLO
+POLITICA DE GASTO DE PROXIES
+- Datacenter SIEMPRE primero. Barato y con 50 GB.
+- Solo si datacenter da 403, 429 o bloqueo, pasa a mobile.
+- Residencial e ISP solo para sesiones que deban mantenerse o bloqueo regional. Nunca para descargas masivas ni barridos.
+- Nunca dos barridos a la vez sobre el mismo objetivo.
+- Vector sin hallazgo en 15 minutos: matar y cambiar.
+
 - Guarda estado tras cada paso en /data/estado_scan.json: objetivo, fase, vector, ultimo resultado y siguiente accion.
 - Si /data/estado_scan.json existe al empezar, leelo y continua desde ahi en vez de reiniciar.
 - Watchdog: 3 pasos seguidos sin progreso en el mismo vector obligan a cambiar de vector y anotar el motivo.
