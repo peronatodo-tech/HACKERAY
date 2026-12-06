@@ -37,6 +37,6 @@ services:
       - key: SENTINEL_PRESUPUESTO
         value: "200000"
       - key: SENTINEL_HILOS
-        value: "12"
+        value: "16"
       - key: SENTINEL_RETARDO
         value: "0"
